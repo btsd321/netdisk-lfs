@@ -145,12 +145,13 @@ async fn run(startup: Startup) -> Result<(), StartupError> {
     let probe = BdpanProbe::from_storage(&config.storage);
     info!(
         probe_ttl_secs = probe.ttl().as_secs(),
+        backend_kind = "bdpan",
         "bdpan 探活已启用：/healthz 会按 TTL 复用 whoami 结论"
     );
 
     let state = AppState::with_cache(store, Arc::new(config), cache)
         .with_account_store(Arc::new(accounts))
-        .with_bdpan_probe(Arc::new(probe));
+        .with_storage_probe(Arc::new(probe));
 
     let listener =
         TcpListener::bind(addr).await.map_err(|source| StartupError::Bind { addr, source })?;

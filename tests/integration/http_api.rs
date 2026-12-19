@@ -166,9 +166,9 @@ fn assert_error_contract(headers: &HeaderMap, body: &Value) {
 }
 
 #[tokio::test]
-async fn given_no_bdpan_probe_when_healthz_then_degraded_503_with_request_id() {
-    // 测试应用没有注入 bdpan 探活器（`AppState::new` 不探测）：宁可报降级，也不谎报
-    // 健康。探活成功/失败的完整矩阵在 tests/health_metrics.rs。
+async fn given_no_storage_probe_when_healthz_then_degraded_503_with_request_id() {
+    // 测试应用没有注入存储后端探活器（`AppState::new` 不探测）：宁可报降级，也不谎报
+    // 健康。探活成功/失败的完整矩阵在 tests/integration/health_metrics.rs。
     let app = TestApp::new(USERS);
 
     let (status, headers, body) =
@@ -177,7 +177,12 @@ async fn given_no_bdpan_probe_when_healthz_then_degraded_503_with_request_id() {
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(
         body,
-        json!({ "status": "degraded", "bdpan": "unavailable", "cache_enabled": true })
+        json!({
+            "status": "degraded",
+            "backend": "unavailable",
+            "backend_kind": "bdpan",
+            "cache_enabled": true
+        })
     );
     assert!(!header_str(&headers, "x-request-id").is_empty());
 }
