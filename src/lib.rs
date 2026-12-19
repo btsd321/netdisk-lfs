@@ -13,6 +13,7 @@ pub mod config;
 pub mod http;
 pub mod logging;
 pub mod store;
+pub mod webdav;
 
 #[cfg(test)]
 mod test_support;
