@@ -11,10 +11,16 @@ git-lfs 客户端 ──HTTPS + Basic Auth──▶ Caddy（TLS 终止，可选�
                                           │ http://127.0.0.1:9001
                                           ▼
                                    netdisk-lfs（systemd system unit，User=lixinlong）
-                                          │ bdpan CLI 子进程
+                                          │ 默认：WebDAV（HTTP Basic）──▶ OpenList 127.0.0.1:5244/dav
+                                          │ 可切换：bdpan CLI 子进程
                                           ▼
                                    百度网盘 /apps/bdpan/lfs/
 ```
+
+默认后端是 `webdav`：OpenList 的百度网盘存储按**挂载路径 `/bdpan`、根文件夹
+`/apps/bdpan`** 配置，专用用户的 `base_path = /bdpan/lfs`；因此账号根内的 `/`
+（`[storage.webdav] objects_root`）对应百度网盘 `/apps/bdpan/lfs`，与
+`[storage.bdpan] objects_root` 是同一份目录，切换 `[storage] backend` 不需要搬迁对象。
 
 ## 0. 目标形态与假设
 
@@ -23,8 +29,11 @@ git-lfs 客户端 ──HTTPS + Basic Auth──▶ Caddy（TLS 终止，可选�
   `$TMPDIR/netdisk-lfs-transient.lock`），第二个实例在绑定端口前就以「已有实例在运行」退出
   （见第 10 节）。
 - 服务只监听 `127.0.0.1:9001`，对外一律经反向代理；`/healthz` 与 `/metrics` 没有认证。
+- 默认后端依赖可用的 OpenList；只有 `[storage] backend = "bdpan"` 时才需要 `bdpan` CLI 与
+  登录凭据（两者可同时保留配置，便于切换）。
 - 运行身份是普通用户 `lixinlong`。换用户要同时改 unit 的 `User=`/`Group=`、`PATH`、
-  `ReadWritePaths=` 与 `bdpan_bin`（四处漏一处就会在运行期才暴露）。
+  `ReadWritePaths=`、`bdpan_bin`（如用 bdpan）以及 `config.toml`/`webdav.env` 的属主
+  （漏一处就会在运行期才暴露）。
 
 安装后的文件与来源：
 
@@ -33,6 +42,7 @@ git-lfs 客户端 ──HTTPS + Basic Auth──▶ Caddy（TLS 终止，可选�
 | `/usr/local/bin/netdisk-lfs` | `cargo build --release` 产物 | `755 root:root` |
 | `/etc/systemd/system/netdisk-lfs.service` | 仓库 `deploy/netdisk-lfs.service` | `644 root:root` |
 | `/etc/netdisk-lfs/config.toml` | 仓库 `config.toml.example` 复制后修改 | `600 lixinlong:lixinlong` |
+| `/etc/netdisk-lfs/webdav.env` | 手动创建，内容 `NETDISK_LFS_WEBDAV_PASSWORD=...`（systemd `EnvironmentFile` 读取；可选，默认后端需要） | `600 lixinlong:lixinlong` |
 | `/var/lib/netdisk-lfs/` | unit 的 `StateDirectory=` 自动创建 | `750 lixinlong:lixinlong` |
 | `/var/lib/netdisk-lfs/accounts.db` | 首次启动（或首个 config 用户登录）时自动创建，SQLite 账户库 | `640 lixinlong:lixinlong` |
 | `/home/lixinlong/.config/bdpan/` | `bdpan login` 自动写入 | `700 lixinlong:lixinlong` |
@@ -41,13 +51,48 @@ git-lfs 客户端 ──HTTPS + Basic Auth──▶ Caddy（TLS 终止，可选�
 
 - 构建机有 Rust 工具链（`rust-toolchain.toml` 固定版本）与网络：
   `cargo build --release --locked`。
-- 服务器有 `bdpan` CLI，且放在 `/home/lixinlong/.local/bin/bdpan`（`config.toml` 的
-  `storage.bdpan_bin` 是绝对路径，不会去 `PATH` 里找）。
-- 网盘目录 `/apps/bdpan/lfs/{objects,tmp}` 已存在（`bdpan mkdir` 幂等，可一次建多级）。
-  `tmp` 必须是 `objects` 的兄弟目录且以 `objects_root` 为前缀，配置校验会拦。
+- **默认 WebDAV 后端**：可用的 OpenList（WebDAV 端点只接受 http/https；样例为同机
+  `http://127.0.0.1:5244/dav`，不走 Caddy），按 1.1 配置百度网盘存储与专用用户。
+- **可选 bdpan 后端**（`[storage] backend = "bdpan"` 或切回时）：服务器有 `bdpan` CLI，放在
+  `/home/lixinlong/.local/bin/bdpan`（`[storage.bdpan] bdpan_bin` 是绝对路径，不会去 `PATH`
+  里找；环境变量 `BDPAN_BIN` 可覆盖）。网盘目录 `/apps/bdpan/lfs/{objects,tmp}` 已存在
+  （`bdpan mkdir` 幂等，可一次建多级）；`tmp_root` 必须是 `objects_root` 的子目录，配置校验
+  会拦。
 - 反向代理（可选但推荐）：Caddy 或 nginx，能签发证书。
 
+> `[storage.bdpan]` 与 `[storage.webdav]` 只要出现在配置里就会被完整解析与校验（包括
+> WebDAV 口令非空），即使当前 `backend` 不是它；不用的 section 建议整段删掉，保留则把参数
+> 备齐。
+
+### 1.1 OpenList 百度网盘存储与专用用户（默认后端）
+
+1. 在 OpenList 管理后台添加百度网盘存储：**挂载路径 `/bdpan`**、**根文件夹 `/apps/bdpan`**
+   （与 `bdpan` CLI 的授权目录一致）。确认存储状态正常、WebDAV 端点可访问（OpenList 的
+   WebDAV 路径是 `/dav`，例如 `http://127.0.0.1:5244/dav`），并确保百度网盘侧
+   `/apps/bdpan/lfs/tmp` 已存在（可用 `bdpan mkdir` 或 OpenList 页面创建；`objects/`、
+   `chunks/`、`manifests/` 会由服务在上传时自动创建）。
+2. 新建专用 OpenList 用户（例如 `netdisk-lfs`）：`base_path` 填 `/bdpan/lfs`，授予 WebDAV
+   读取/管理权限以及文件写、移动、删除权限。不要复用 `admin`（其权限位不含 WebDAV 管理
+   权限，写入会返回 403），也不要用覆盖整个网盘的账号（如 `base_path = /`）。
+3. 用该用户验证 WebDAV 可写可读（也可在服务启动后看 `/healthz` 的 `backend` 与
+   `backend_kind`）；口令只写进 3.2 的 `webdav.env`，不要贴进命令行历史、issue 或提交。
+4. 两条后端的目录对应关系如下；验收“切回 bdpan”时两条通道必须看到同一批对象：
+
+   | 位置 | 值 |
+   |---|---|
+   | OpenList 挂载路径 | `/bdpan` |
+   | OpenList 存储根文件夹（百度网盘） | `/apps/bdpan` |
+   | OpenList 专用用户 `base_path` | `/bdpan/lfs` |
+   | `[storage.webdav] objects_root`（账号根内） | `/` |
+   | `[storage.webdav] tmp_root`（账号根内） | `/tmp` |
+   | 对应百度网盘物理目录 | `/apps/bdpan/lfs`（`objects/`、`chunks/`、`manifests/` 与 `tmp/`） |
+
+OpenList 目录元数据默认缓存约 30 分钟，所以 `/healthz` 的 WebDAV 探活不用已缓存目录，而是
+对 `objects/` 下每次新生成的唯一不存在路径发 `HEAD`（200/404 视为查询成功）。
+
 ## 2. bdpan 首次登录（带外操作，**不**放进 unit）
+
+默认 `webdav` 部署可跳过本节；只有 `[storage] backend = "bdpan"` 或切回 bdpan 前才需要完成。
 
 登录是交互式的：CLI 打印一个 URL 与设备码，等你在浏览器里授权。systemd 里没有
 TTY、也没人盯着屏幕，把它写进 `ExecStartPre=` 只会让服务在无人值守时卡住，所以
@@ -64,7 +109,7 @@ sudo -u lixinlong -H bash -lc 'bdpan login'
 - 凭据落在 `/home/lixinlong/.config/bdpan/`（`config.json`、`.token_key`），
   权限 `600`。
 - token 约 30 天有效；续期由 CLI 自己完成，前提是该目录**可写**（第 4 节的沙箱说
-  明为什么 `ProtectHome` 不能设成 `true`）。续期失败时 `/healthz` 会报
+  明为什么 `ProtectHome` 不能设成 `true`）。在 bdpan 后端下续期失败时 `/healthz` 会报
   `auth_failed`（第 8 节）。
 - 确认方式（不要贴输出）：
 
@@ -86,7 +131,7 @@ sudo install -m 600 -o lixinlong -g lixinlong config.toml.example /etc/netdisk-l
 sudoedit /etc/netdisk-lfs/config.toml
 ```
 
-`config.toml` 里必须改两处：
+`config.toml` 里至少改这些：
 
 1. `[auth.users]` 的口令哈希与用户名。生成哈希：
 
@@ -98,8 +143,88 @@ sudoedit /etc/netdisk-lfs/config.toml
    （读写 + `/admin` 账户管理，见第 13 节）。
    不要把口令本身写进配置文件或提交信息。
 
-2. `[storage] bdpan_bin` 指向真实的 CLI 绝对路径（默认已写好
+2. `[storage]`：确认 `backend`（默认 `webdav`）、`max_object_bytes`、`chunk_size_bytes`；
+   按需填写 `[storage.webdav]` 与 `[storage.bdpan]`（见 3.1）。
+3. 若使用 bdpan：`[storage.bdpan] bdpan_bin` 指向真实的 CLI 绝对路径（默认已写好
    `/home/lixinlong/.local/bin/bdpan`）。
+4. WebDAV 口令：按 3.2 写入 `/etc/netdisk-lfs/webdav.env`（权限 `600`）；不要把真实口令
+   写进 `config.toml` 或提交信息。
+
+### 3.1 存储配置与默认值
+
+`config.toml.example` 已按新结构给出完整样例（`[storage]` + `[storage.bdpan]` +
+`[storage.webdav]`），关键字段如下：
+
+```toml
+[storage]
+backend = "webdav"            # webdav（默认）| bdpan；切换只改这一行
+max_object_bytes = 0          # 逻辑对象总上限（字节）；0 = 不限制，超限返回 422
+chunk_size_bytes = 2147483648 # 分片阈值；默认 2 GiB，必须 > 0 且 ≤ 32 GiB
+
+[storage.bdpan]
+objects_root = "/apps/bdpan/lfs"
+tmp_root = "/apps/bdpan/lfs/tmp"
+bdpan_bin = "/home/lixinlong/.local/bin/bdpan"
+max_bdpan_procs = 4
+bdpan_timeout_secs = 300
+bdpan_min_throughput_bytes_per_sec = 102400
+
+[storage.webdav]
+url = "http://127.0.0.1:5244/dav"
+username = "netdisk-lfs"
+password = ""                 # 生产留空，由 NETDISK_LFS_WEBDAV_PASSWORD 提供
+objects_root = "/"
+tmp_root = "/tmp"
+max_requests = 2
+timeout_secs = 300
+min_throughput_bytes_per_sec = 102400
+```
+
+| 键 | 默认/约束 | 说明 |
+|---|---|---|
+| `storage.backend` | `webdav` | `webdav` 或 `bdpan`；选中的后端必须有对应 section |
+| `storage.max_object_bytes` | 必填（样例 `0`） | 逻辑对象总大小上限，`0` = 不限制；非 0 超限在 batch 与 PUT 返回 422 |
+| `storage.chunk_size_bytes` | 2 GiB；`> 0` 且 `≤ 32 GiB` | 逻辑对象超过该值改走分片 + manifest；非法值启动即报错 |
+| `storage.bdpan.objects_root` / `tmp_root` / `bdpan_bin` | 必填（`bdpan_bin` 可用 `BDPAN_BIN` 覆盖） | `objects_root` 必须在 `/apps/bdpan/` 下；`tmp_root` 是其子目录；`bdpan_bin` 绝对路径 |
+| `storage.bdpan.max_bdpan_procs` | 必填（样例 `4`） | 同时存在的 bdpan 子进程上限 |
+| `storage.bdpan.bdpan_timeout_secs` | 300 | 非传输命令固定超时与传输启动宽限（秒）；`0` = 不设超时 |
+| `storage.bdpan.bdpan_min_throughput_bytes_per_sec` | 102400（100 KiB/s） | 传输超时 = 启动宽限 + 文件大小/该值；`0` = 关闭按大小放大 |
+| `storage.webdav.url` / `username` | 必填 | URL 只接受 http/https 且不得内嵌用户名/口令；`url` 不建议经 Caddy |
+| `storage.webdav.password` | 可为空（改由环境变量提供） | 优先级：进程环境 > `.env` > TOML；全部为空时启动报错；不进日志 |
+| `storage.webdav.objects_root` / `tmp_root` | `/` 与 `/tmp`（样例） | 账号根内路径；`tmp_root` 必须是 `objects_root` 的严格子目录 |
+| `storage.webdav.max_requests` | 2 | 同时进行的 WebDAV 请求上限（OpenList 上传会整包落临时目录） |
+| `storage.webdav.timeout_secs` / `min_throughput_bytes_per_sec` | 300 / 102400 | 单请求固定超时与按分片大小放大超时；`0` 表示关闭对应项 |
+
+- **大对象**：超过 `chunk_size_bytes` 的逻辑对象在服务端分片（`chunks/` + `manifests/`），
+  所以 `max_object_bytes = 0` 时可以支持远超 64 GiB 的单文件；`bdpan` 的单文件上限仍作用在
+  每个直接对象/物理分片上。默认 2 GiB 分片下单个清单可容纳约 16 TiB 对象；极小分片配超大
+  对象会因 1 MiB 清单上限在开始上传分片前被拒绝。
+- **破坏性变更**：扁平 `[storage]` 下的 `objects_root`、`tmp_root`、`bdpan_bin`、
+  `max_bdpan_procs`、`bdpan_timeout_secs`、`bdpan_min_throughput_bytes_per_sec` 已移除，
+  启动时会报错并提示迁移。步骤见 9.1。
+- **两个 section 出现即校验**：即使 `backend = "bdpan"`，保留 `[storage.webdav]` 也会检查其
+  必填字段与口令；不需要的 section 请整段删除。
+
+### 3.2 WebDAV 口令文件与权限
+
+生产把口令放单独的环境文件（`600`，属主运行用户），由 systemd unit 的
+`EnvironmentFile=-/etc/netdisk-lfs/webdav.env` 注入：
+
+```bash
+sudo install -m 600 -o lixinlong -g lixinlong /dev/null /etc/netdisk-lfs/webdav.env
+sudoedit /etc/netdisk-lfs/webdav.env
+```
+
+文件内容只有一行（示例占位，不要把真实口令写进仓库或聊天）：
+
+```text
+NETDISK_LFS_WEBDAV_PASSWORD=<OpenList 专用用户的口令>
+```
+
+- 前缀 `-` 表示文件不存在也不报错；但默认 WebDAV 部署仍需要口令（TOML 或环境变量二选一）。
+- 口令不会写入日志、错误体、tracing 字段或进程 argv；`WebdavConfig` 的 `Debug` 已脱敏。
+- 修改口令后 `sudo systemctl restart netdisk-lfs`；`/healthz` 的探活结论最多 30s 刷新。
+- 切回 `bdpan` 后可以保留该文件（无害）；若删掉 `[storage.webdav]` 就不再需要它。
 
 数据目录 `/var/lib/netdisk-lfs` 由 unit 的 `StateDirectory=` 在首次启动时创建并
 chown 给 `User=`；想提前建也行：
@@ -131,7 +256,8 @@ journalctl -u netdisk-lfs -f
 冒烟检查：
 
 ```bash
-curl -fsS http://127.0.0.1:9001/healthz            # 期望 {"status":"ok","bdpan":"ok","cache_enabled":true}
+curl -fsS http://127.0.0.1:9001/healthz            # 默认期望 {"status":"ok","backend":"ok","backend_kind":"webdav","cache_enabled":true}
+# 切到 bdpan 后 backend_kind 应为 "bdpan"，其余字段语义不变
 curl -s  http://127.0.0.1:9001/metrics | head      # 期望 6 个 netdisk_lfs_cache_* 指标
 ```
 
@@ -139,11 +265,13 @@ curl -s  http://127.0.0.1:9001/metrics | head      # 期望 6 个 netdisk_lfs_ca
 
 | 现象 | 常见原因 |
 |---|---|
-| `status=1`，日志有「配置加载失败」 | 字段拼错、缺字段、`objects_root` 不在 `/apps/bdpan/` 下、`cache.max_bytes = 0` |
+| `status=1`，日志有「配置加载失败」 | 字段拼错、缺字段、旧版扁平 `storage` 字段未迁移、`storage.webdav.password` 为空、`objects_root` 不在 `/apps/bdpan/` 下、`chunk_size_bytes` 越界、`cache.max_bytes = 0` |
 | `status=1`，日志有「绑定监听地址失败」 | 9001 被占（`ss -ltnp \| grep 9001`），或 `listen` 写了别的地址 |
 | `status=1`，日志有「创建缓存目录失败」 | `/var/lib/netdisk-lfs` 权限不对，或不在 `ReadWritePaths=` 内（`ProtectSystem=strict` 会拒绝写） |
-| `/healthz` 503 `bdpan unavailable` | CLI 路径错/无执行权限/网盘不可达（第 8 节） |
-| `/healthz` 503 `bdpan auth_failed` | token 过期或被吊销，重新 `bdpan login`（第 2 节） |
+| `/healthz` 503 `backend=unavailable`（webdav） | OpenList 未启动、URL 不可达、超时或返回 5xx（第 8 节） |
+| `/healthz` 503 `backend=auth_failed`（webdav） | 专用用户口令/权限错误（WebDAV 401/403）；核对 `webdav.env` 与 1.1 的权限 |
+| `/healthz` 503 `backend=unavailable`（bdpan） | CLI 路径错、无执行权限、输出无法解析或网盘不可达（第 8 节） |
+| `/healthz` 503 `backend=auth_failed`（bdpan） | token 过期或被吊销，重新 `bdpan login`（第 2 节） |
 
 崩溃循环会被 systemd 限速（默认 5 次/10 秒），此时 `systemctl status` 显示
 `start request repeated too quickly`；修好配置后 `sudo systemctl reset-failed netdisk-lfs`
@@ -293,45 +421,58 @@ sudoedit /etc/netdisk-lfs/config.toml
 sudo systemctl restart netdisk-lfs
 ```
 
-- 目录布局：`<cache.dir>/<aa>/<bb>/<oid>`；`*.part` 是在途下载的中转文件，
-  启动时会删掉超过 1 小时的残留。
+- 目录布局：`<cache.dir>/<aa>/<bb>/<oid>`。`<oid>.part` 是未完成下载的中转文件：WebDAV
+  遇到可续传失败（断连、超时、429/5xx 等）会保留它，下一次同 oid 请求用 Range 从已有长度
+  继续；不可续传失败（404、哈希不符、损坏清单、永久 4xx）立即删除。启动时会删掉超过 1 小时
+  的 `.part` 残留。分片对象还会在同目录产生 `.part.chunks.part` sidecar 记录分片进度；
+  保留的 partial 也计入缓存预算，超限时按 mtime 从最旧的开始淘汰。
 - 缓存命中不写盘（访问序记在内存），所以 `atime` 不可作运维依据，看 `/metrics`。
 - 上传缓冲在 `/var/lib/netdisk-lfs/upload/`，正常情况下请求结束即删除，残留同样
-  由启动清理兜底。
+  由启动清理兜底。分片上传/清单/下载使用的本地临时文件在系统临时目录的
+  `netdisk-lfs-transient/` 专用子目录（unit 开 `PrivateTmp=true` 时为服务私有 `/tmp`），
+  异常退出时由启动扫描清理；`bdpan` 不支持 Range，失败不会保留 `.part`。
 - 磁盘写满会让上传/入缓存失败（请求报错，缓存按“可降级”处理），目前**没有**
   剩余空间阈值主动拒绝上传（第 10 节），需要靠监控告警。
+- 上游下载中断时对象请求会返回 **503**（`StoreError::Interrupted` → 503，可续传），
+  后端/协议错误仍按 502/422 等映射；具体见 8 节与 `specs/api.md`。
 
-## 8. 排障：token 失效与降级
+## 8. 排障：后端降级与健康检查
 
-`/healthz` 是判定入口。它有三个降级维度，任何一项不对就回 **503**：
+`/healthz` 是判定入口，响应固定四个字段：
 
 ```json
-{"status":"degraded","bdpan":"auth_failed","cache_enabled":true}
+{"status":"ok","backend":"ok","backend_kind":"webdav","cache_enabled":true}
 ```
 
 | 字段/取值 | 含义 | 处理 |
 |---|---|---|
-| `bdpan="ok"` | `bdpan whoami` 成功 | — |
-| `bdpan="auth_failed"` | token 过期或被吊销 | 重新 `bdpan login`（第 2 节），无需重启：探活结论最多 30s 后自动刷新 |
-| `bdpan="unavailable"` | CLI 起不来/输出无法解析/网盘不可达 | 看 `journalctl` 里带 `cmd=` 的 warn，检查 `bdpan_bin`、PATH、网络 |
-| `cache_enabled=false` | 缓存目录建不出来或扫描失败，已降级为直通 | 看启动 warn，检查目录权限与 `ReadWritePaths=` |
+| `status="ok"` / `"degraded"` | 只有 `backend="ok"` 才是 `ok` 并返回 **200**；否则 `degraded` 返回 **503** | — |
+| `backend="ok"` | `bdpan whoami` 成功，或 WebDAV 对 `objects/` 下唯一不存在路径的 `HEAD` 返回 200/404 | — |
+| `backend="auth_failed"` | bdpan token 过期/被吊销，或 WebDAV 返回 401/403 | bdpan：重新 `bdpan login`（第 2 节）；WebDAV：核对 `webdav.env` 中的专用用户口令与 1.1 的权限，无需重启，探活结论最多 30s 刷新 |
+| `backend="unavailable"` | bdpan：CLI 起不来/输出无法解析/网盘不可达；WebDAV：OpenList 不可达、超时、网络错误或 5xx | 看 `journalctl` 里带 `backend_kind=` 的探活 warn，检查对应后端配置、OpenList 状态与网络 |
+| `backend_kind="bdpan"` / `"webdav"` | 当前实际生效的后端 | 切换 `[storage] backend` 并重启后应随之变化 |
+| `cache_enabled=false` | 缓存目录建不出来或扫描失败，已降级为直通 | 看启动 warn，检查目录权限与 `ReadWritePaths=`；**只上报不触发 503** |
 
-**token 失效不等于服务不可用**：它只影响回源（batch 探测、PUT、缓存未命中的 GET）。
-已经在本地缓存里的对象仍可正常下载，只是没有缓存的请求会失败。所以看到 503 时先
-确认影响面，再去续 token，不要把缓存也一起清掉（会让影响面扩大到全部对象）。
+旧版响应里的 `bdpan` 字段已移除，解析该字段的监控/脚本需改读 `backend` 与 `backend_kind`。
+WebDAV 探活使用独立的短超时客户端（不重试、不占业务并发许可），每次对 `objects/` 下新生成的
+唯一路径发 `HEAD`，避免 OpenList 的 30 分钟目录缓存造成假健康。
+
+**后端失效不等于服务不可用**：token 失效或 OpenList 不可用只影响回源（batch 探测、PUT、
+缓存未命中的 GET）。已经在本地缓存里的对象仍可正常下载，只是没有缓存的请求会失败。所以看到
+503 时先确认影响面，再去修复对应后端，不要把缓存也一起清掉（会让影响面扩大到全部对象）。
 
 定位具体请求：
 
 ```bash
 # 每条响应都有服务端生成的 x-request-id，把它与日志里的 request_id 对上
-journalctl -u netdisk-lfs --since "15 min ago" | grep -i 'bdpan 探活失败'
+journalctl -u netdisk-lfs --since "15 min ago" | grep -E 'bdpan 探活失败|WebDAV 探活失败'
 journalctl -u netdisk-lfs --since "15 min ago" | grep '<粘贴的 request_id>'
 ```
 
 > 请求 id 一律由服务端生成：客户端或反代传来的 `x-request-id` 不会被采信（防止伪造
 > 关联关系），回写的是服务端自己那个。
 
-## 9. 升级流程
+## 9. 升级、迁移与验收
 
 ```bash
 # 1) 构建（在开发机或服务器上）
@@ -354,26 +495,159 @@ curl -s  http://127.0.0.1:9001/metrics | grep -c '^netdisk_lfs_'
   `/var/lib/netdisk-lfs/cache` 就不会变长。
 - 改了 unit 文件要 `sudo systemctl daemon-reload`；只改 `config.toml` 要
   `sudo systemctl restart netdisk-lfs`。
-- 回滚：把 `netdisk-lfs.bak` 换回去再 `restart`。数据目录不用动（账户库只有新版本会读），
-  但**旧二进制不认识 `[accounts]` 段**：配置是 `deny_unknown_fields`，回滚前先注释掉该段，
-  否则启动即报配置错误。
+- 回滚二进制：把 `netdisk-lfs.bak` 换回去再 `restart`。数据目录不用动，但旧二进制与旧
+  配置必须配套：配置是 `deny_unknown_fields`，**不认识 `[accounts]`、嵌套的
+  `[storage.bdpan]` / `[storage.webdav]`**，回滚前要恢复旧版扁平 `[storage]`（保留一份
+  `config.toml` 旧副本）并注释掉 `[accounts]`，否则启动即报配置错误。旧二进制也不认识
+  分片清单（`manifests/`、`chunks/`），回滚后分片对象不可读；如果已经写入分片对象，
+  优先只回滚后端（同一新二进制把 `[storage] backend` 切回 `bdpan`），不要回滚二进制。
+
+### 9.1 从旧版扁平 storage 迁移到 WebDAV 默认后端
+
+旧版把 `objects_root`、`tmp_root`、`bdpan_bin` 等直接写在 `[storage]` 下；新版改为
+`[storage]` 公共项 + `[storage.bdpan]` / `[storage.webdav]` 两个 section。旧扁平字段会被
+启动校验明确拒绝。迁移前做好备份（`config.toml` 与数据目录），步骤：
+
+1. **备份**：`sudo cp -a /etc/netdisk-lfs/config.toml /etc/netdisk-lfs/config.toml.bak`；
+   至少备份 `/var/lib/netdisk-lfs/accounts.db`（缓存可重建）。若可能回滚旧二进制，保留一份
+   旧配置文件在仓库之外。
+2. **准备 OpenList**：按 1.1 建立挂载 `/bdpan`（根 `/apps/bdpan`）与专用用户
+   `base_path = /bdpan/lfs`，并按 3.2 创建 `webdav.env`（`600`）。
+3. **改配置**：把 bdpan 参数原样搬到 `[storage.bdpan]`，新增 `[storage.webdav]`，
+   `[storage]` 只保留 `backend`、`max_object_bytes`、`chunk_size_bytes`：
+
+   ```toml
+   # 旧写法（会启动失败，已移除）
+   # [storage]
+   # objects_root = "/apps/bdpan/lfs"
+   # tmp_root = "/apps/bdpan/lfs/tmp"
+   # bdpan_bin = "/home/lixinlong/.local/bin/bdpan"
+   # max_bdpan_procs = 4
+   # bdpan_timeout_secs = 300
+   # bdpan_min_throughput_bytes_per_sec = 102400
+
+   [storage]
+   backend = "webdav"            # 需要先回滚到 bdpan 时填 "bdpan"
+   max_object_bytes = 0
+   chunk_size_bytes = 2147483648
+
+   [storage.bdpan]
+   objects_root = "/apps/bdpan/lfs"
+   tmp_root = "/apps/bdpan/lfs/tmp"
+   bdpan_bin = "/home/lixinlong/.local/bin/bdpan"
+   max_bdpan_procs = 4
+   bdpan_timeout_secs = 300
+   bdpan_min_throughput_bytes_per_sec = 102400
+
+   [storage.webdav]
+   url = "http://127.0.0.1:5244/dav"
+   username = "netdisk-lfs"
+   password = ""                # 由 webdav.env 的 NETDISK_LFS_WEBDAV_PASSWORD 注入
+   objects_root = "/"
+   tmp_root = "/tmp"
+   max_requests = 2
+   timeout_secs = 300
+   min_throughput_bytes_per_sec = 102400
+   ```
+
+   未显示的 `[server]`、`[cache]`、`[accounts]`、`[auth.users]` 保持原样；完整字段与默认值
+   见 3.1 和 `config.toml.example`。
+4. **更新 unit 与重启**：
+
+   ```bash
+   sudo install -m 644 deploy/netdisk-lfs.service /etc/systemd/system/netdisk-lfs.service
+   sudo systemctl daemon-reload
+   sudo systemctl restart netdisk-lfs
+   journalctl -u netdisk-lfs -n 50    # 应显示实际后端为 webdav
+   ```
+
+5. **冒烟与验收**：`curl -fsS http://127.0.0.1:9001/healthz` 的 `backend_kind` 应为
+   `webdav`、`backend` 为 `ok`；再按 9.2 完成小对象、>64 GiB、续传与切回 bdpan 验收。
+6. **回滚**：
+   - 同版本二进制只需回滚后端：把 `[storage] backend` 改成 `"bdpan"`，确认 bdpan 登录态，
+     `restart` 后检查 `/healthz` 的 `backend_kind` 为 `bdpan`；对象布局不需要迁移。
+   - 对象目录未变：两端 `objects/` 的现有直接对象直接可读；切到 WebDAV 后写出的分片对象
+     （`chunks/` + `manifests/`）两种后端共享 `CasStore`，同样可读。
+   - 若必须回滚到旧版二进制，按本节开头说明先恢复旧扁平配置并移除嵌套 section；同时注意旧
+     二进制不支持分片对象。
+
+### 9.2 验收步骤（切换 WebDAV 后按顺序执行）
+
+以下会读写真实网盘；先在非生产时间或用独立对象确认。客户端仓库配置见第 6 节，下面假设
+已有可用 `.lfsconfig` 与 git 凭据。
+
+1. **健康检查**：`curl -fsS http://127.0.0.1:9001/healthz` 应返回
+   `backend="ok"`、`backend_kind="webdav"`、`cache_enabled=true`。在可中断 OpenList 的
+   测试环境里可再验证：停 OpenList 后 503 且 `backend="unavailable"`；改错口令重启网关
+   得到 `backend="auth_failed"`（验证后恢复）。旧监控字段 `bdpan` 已不存在。
+2. **小对象**：提交并推送一个 1 MiB 文件，在另一客户端或清掉本地 `.git/lfs/objects` 后
+   重新拉取，比对 sha256：
+
+   ```bash
+   head -c 1048576 /dev/urandom > small.bin
+   git lfs track 'small.bin'
+   git add .lfsconfig .gitattributes small.bin && git commit -m "lfs acceptance: small"
+   git push origin main
+   # 在另一台客户端，或先 rm -rf .git/lfs/objects 之后：
+   git lfs pull
+   sha256sum small.bin
+   ```
+
+   服务端应无回源/哈希错误；此时对象应在网盘 `/apps/bdpan/lfs/objects/<aa>/<bb>/<oid>`。
+3. **>64 GiB 大对象**：确认网关本地上传缓冲、系统临时目录、OpenList 临时目录（如
+   `/opt/openlist/data/temp`）和缓存盘都有足够余量（至少按 1 份完整对象 + 2 个分片缓冲
+   预留；拉回时再留 1 份缓存）。用 `fallocate -l 70G big.bin` 生成（文件系统需支持稀疏/
+   预分配）后提交推送：
+
+   ```bash
+   fallocate -l 70G big.bin
+   git lfs track 'big.bin'
+   git add .gitattributes big.bin && git commit -m "lfs acceptance: >64GiB"
+   git push origin main
+   # 在另一台客户端，或先 rm -rf .git/lfs/objects 之后：
+   git lfs pull
+   sha256sum big.bin
+   ```
+
+   默认 2 GiB 分片下应为 35 个分片 + 1 个清单，可在 OpenList/百度网盘
+   `/apps/bdpan/lfs/` 下看到 `manifests/<aa>/<bb>/<oid>` 与
+   `chunks/<aa>/<bb>/<chunk_oid>`；单个物理文件远小于 64 GiB。检查网关日志中分片上传与
+   清单提交成功、`/healthz` 仍为 200。
+4. **下载断点续传**：先用单测确认回归：`cargo test --test unit resume`（或
+   `scripts/check.sh`）。手工验证需制造**网关到 OpenList 的上游中断**（客户端自己取消会清理
+   当前未完成的 `.part`，不算此场景）：选一个未缓存的大对象开始 GET，中途停 OpenList 或
+   断开其 WebDAV 连接；此时请求应返回 **503**，`/var/lib/netdisk-lfs/cache` 下保留
+   `<oid>.part`（分片对象另有 `<oid>.part.chunks.part`）；恢复 OpenList 后重试同一请求，
+   服务端应带 `Range` 从已有长度继续，最终 200 且 sha256 与 oid 一致，成功后 `.part` 消失。
+   若中断期间是永久错误（404、哈希不符、损坏清单），`.part` 会被删除而不是保留。
+5. **切回 bdpan**：确认 `sudo -u lixinlong -H /home/lixinlong/.local/bin/bdpan whoami` 正常，
+   把 `[storage] backend` 改成 `"bdpan"`（若保留 `[storage.webdav]`，仍要保证其口令可用；
+   否则删除该 section），`sudo systemctl restart netdisk-lfs`，确认
+   `curl -fsS http://127.0.0.1:9001/healthz` 为 `backend_kind="bdpan"`、`backend="ok"`。
+   重新拉取第 2、3 步的小对象与分片大对象并核对 sha256，确认 WebDAV 写入的分片/清单可被
+   bdpan 读取；同时 `bdpan ls /apps/bdpan/lfs/manifests`、`bdpan ls /apps/bdpan/lfs/chunks`
+   能看到对应路径。验收完成后把 `backend` 改回期望值并重启。
 
 ## 10. 已知边界
 
 | 边界 | 说明 |
 |---|---|
 | 单实例 | 进程内强制，三把 flock 分别保护数据根、`cache.dir` 与临时中转目录：共用其中任何一个的第二个实例都会在启动时失败（崩溃由内核自动释放，无残留锁）。锁文件新建为 0600 且拒绝符号链接。跨机器仍没有分布式锁，同 oid 并发上传只靠 `mv` 冲突兜底 |
-| token 30 天 | access_token 官方有效期 30 天、刷新后仍 30 天；长期凭据是 refresh_token（官方文档标称 **10 年**）。`bdpan` 内置刷新流程（`grant_type=refresh_token`），前提是 `~/.config/bdpan` 可写；只有 refresh_token 失效/被撤销或用户解除授权才需人工 `login` |
-| 单对象大小 | `storage.max_object_bytes` 默认 **0 = 不限制**（实测 4.5 GiB 往返 sha256 一致）；实际大小受网盘单文件限制、本地磁盘余量与 `bdpan_timeout_secs` 约束。非 0 时超限回 422，不做分片 |
+| bdpan token 30 天 | 仅 bdpan 后端：access_token 官方有效期 30 天、刷新后仍 30 天；长期凭据是 refresh_token（官方文档标称 **10 年**）。`bdpan` 内置刷新流程（`grant_type=refresh_token`），前提是 `~/.config/bdpan` 可写；只有 refresh_token 失效/被撤销或用户解除授权才需人工 `login` |
+| 单对象大小与分片 | `storage.max_object_bytes` 默认 **0 = 不限制**（限制逻辑对象总大小）；超过 `storage.chunk_size_bytes`（默认 2 GiB、上限 32 GiB）的对象在服务端分片为 `chunks/` + `manifests/`，因此支持 >64 GiB 单文件（默认分片约 16 TiB 级，受 1 MiB 清单上限约束）。`bdpan`/OpenList 的单文件上限只作用在每个直接对象与物理分片上；非 0 的 `max_object_bytes` 超限返回 422 |
+| 分片清理 | `chunks/` 没有引用计数/GC：删除对象只删 `objects/` 或 `manifests/`，共享分片与孤儿分片都会保留；上传失败/取消留下的远端 `tmp/` 残留由下次同内容上传前清理兜底或运维手工清理，已提交分片不随失败删除 |
+| 大对象本地盘 | LFS PUT 仍把整个对象缓冲到本地上传目录，分片时再留 1 个分片临时文件；WebDAV 上传还会让 OpenList 整包落到其临时目录（如 `/opt/openlist/data/temp`）再分片。>64 GiB 上传需为两处留足磁盘；建议监控 OpenList 临时目录与 `/var/lib/netdisk-lfs/upload` |
+| 下载续传 | WebDAV 支持直接对象/分片对象的 Range 续传，缓存 `<oid>.part` 与 `.part.chunks.part` 在可续传失败时保留、在 404/哈希不符/损坏清单等永久错误时删除；`bdpan` 不支持 Range，失败按后端错误（502）且清理 `.part`。向客户端提供 `Range` 仍由缓存文件支持 |
+| OpenList 依赖 | 默认后端依赖同机 OpenList；它同时服务其它挂载时，大流量上传会争用其临时盘与线程，OpenList 不可用会让 LFS 回源失败（缓存命中仍可读）。目录缓存约 30 分钟，`/healthz` 已用唯一不存在路径探活规避假阳性；必要时可把 `backend` 切回 `bdpan` |
 | 无 LFS 锁 | `git lfs lock` 系列端点未实现 |
 | 删账户不删对象 | 对象全局共享、内容寻址：注销/删除账户只删账户行与凭据，**不删任何 LFS 对象**，也没有「某人的对象」视图（见 [accounts.md](accounts.md)） |
-| 大对象超时 | 传输超时 = `bdpan_timeout_secs`（启动宽限，默认 300s）+ 文件大小 / `bdpan_min_throughput_bytes_per_sec`（默认 100 KiB/s）。即平均速度低于 100 KiB/s 未传完才判卡死：4.5 GiB 约给 13 小时、50 GiB 约给 6 天，正常传输（实测上行 ~5 MiB/s）不会误杀。两项均可配，0 表示关闭该因子。上传期间进程被杀由 `kill_on_drop` 结束 CLI，残留由启动扫描清理 |
+| 大对象超时 | 后端各自按「固定超时/启动宽限 + 大小 / 最低吞吐」推导：bdpan 用 `bdpan_timeout_secs`（默认 300s）+ 文件大小 / `bdpan_min_throughput_bytes_per_sec`；WebDAV 用 `timeout_secs`（默认 300s）+ 分片/请求大小 / `min_throughput_bytes_per_sec`（默认均 100 KiB/s）。平均速度低于 100 KiB/s 未传完才判卡死；0 表示关闭对应因子。上传期间进程被杀由 `kill_on_drop` 结束子进程或取消请求，残留由启动扫描清理 |
 | 无配额/限速 | 不按账户限额，LFS 传输也没有速率限制；账户侧只有注册（来源地址/小时）与登录失败（用户名/5 分钟）限速，见 [accounts.md](accounts.md) |
 | 指标有限 | `/metrics` 只有缓存维度；HTTP 延迟/状态码计数尚未导出 |
 | 无配置自检 | 没有 `--check-config`，配置错误靠启动失败暴露 |
-| 故障发现延迟 | 探活结论缓存 30s，最长 30s 后才发现 token 失效（换来的是不为每个探针起子进程） |
+| 故障发现延迟 | 探活结论缓存 30s，最长 30s 后才发现 token 失效或 OpenList 不可用（换来的是不为每个探针起子进程/发请求） |
 | 磁盘写满 | 请求会失败，但没有“剩余空间低于阈值就拒绝上传”的主动保护 |
-| 无优雅分片上传 | 客户端 `git lfs` 的 basic transfer 是一次 PUT 整个对象，中断即重传 |
+| 无优雅分片上传 | 客户端 `git lfs` 的 basic transfer 是一次 PUT 整个对象，中断即重传；服务端已提交的分片按内容寻址复用，不必重传已完成分片 |
 
 ## 11. 监控接入
 
@@ -395,7 +669,7 @@ ssh -N -L 9001:127.0.0.1:9001 lixinlong@lfs-host
 
 | 指标来源 | 条件 | 含义 |
 |---|---|---|
-| `/healthz` 状态码 | 持续 503 超过 2 分钟 | 后端不可用或 token 失效 |
+| `/healthz` 状态码 | 持续 503 超过 2 分钟 | 当前后端不可用（`backend=unavailable`）或鉴权失效（`backend=auth_failed`）；查看响应体的 `backend_kind` 判断是 webdav 还是 bdpan |
 | `netdisk_lfs_cache_used_bytes / netdisk_lfs_cache_max_bytes` | 长期 > 0.9 | 预算太小，缓存在反复淘汰 |
 | `rate(netdisk_lfs_cache_evictions_total[10m])` | 明显 > 0 | 同上，且表现为反复回源 |
 | `rate(netdisk_lfs_cache_misses_total[10m])` | 突然抬升 | 新仓库拉取、缓存被清、或对象集合变化 |
@@ -423,7 +697,7 @@ sudo scripts/uninstall.sh --yes --purge
 | 行为 | 说明 |
 |---|---|
 | 安装位置 | `PREFIX`（默认 `/opt/netdisk-lfs`）：`bin/netdisk-lfs` + `share/deploy.md` + `share/config.toml.example` |
-| 配置 | 缺失时才从 `config.toml.example` 生成到 `CONFIG_DIR`（默认 `/etc/netdisk-lfs`，权限 `600`），并把 `bdpan_bin`、`cache.dir` 改成当前环境值；**已存在则不覆盖**，但会校正属主并检查 `bdpan_bin`/`cache.dir` 是否与当前身份、`DATA_DIR` 一致 |
+| 配置 | 缺失时才从 `config.toml.example` 生成到 `CONFIG_DIR`（默认 `/etc/netdisk-lfs`，权限 `600`），并把 `bdpan_bin`、`cache.dir` 改成当前环境值；**已存在则不覆盖**，但会校正属主并检查 `bdpan_bin`/`cache.dir` 是否与当前身份、`DATA_DIR` 一致。**不会创建 `/etc/netdisk-lfs/webdav.env`**，默认 WebDAV 部署需按 3.2 手动创建后再启动 |
 | 数据 | 创建 `DATA_DIR` 及 `cache/`、`upload/` 并 chown 给运行用户（默认 `/var/lib/netdisk-lfs`） |
 | unit | 由 `deploy/netdisk-lfs.service` 渲染 `ExecStart`/`User`/`Group`/`WorkingDirectory`/`Environment`/`ReadWritePaths`（每个替换都校验模板未漂移），安装后 `daemon-reload` + `enable` + `restart`，再用 `is-active` 确认进程没在崩溃循环 |
 | 构建 | 以调用用户（`SUDO_USER`）身份 `cargo build --release --locked`，避免 root 污染 `target/` 与 sudo 的 secure_path 找不到 cargo |
@@ -432,10 +706,13 @@ sudo scripts/uninstall.sh --yes --purge
 | 路径安全 | 所有路径先归一化（去尾斜杠、拒绝空段/`.`/`..`），再按白名单校验：`PREFIX` 只能在 `/opt`、`/usr/local`、`/tmp` 下，`CONFIG_DIR` 只能在 `/etc`、`/tmp` 下，`DATA_DIR` 只能在 `/var/lib`、`/tmp` 下，且不能等于这些顶层目录本身 |
 | 自测 | `scripts/deploy.sh --self-test` / `scripts/uninstall.sh --self-test` 覆盖归一化与白名单边界；`SKIP_SYSTEMD=1` 且 `UNIT_DIR` 仍是 `/etc/systemd/system` 时，卸载脚本拒绝删除 unit 文件，避免自测误删生产 unit |
 | 卸载护栏 | 默认保留配置与数据；`--purge` 才删除；非交互环境必须显式 `--yes`；每个删除步骤失败都会带上下文报错 |
-| 不触碰 | bdpan 登录凭据（`~/.config/bdpan`）、Caddy 配置、网盘对象 |
+| 不触碰 | bdpan 登录凭据（`~/.config/bdpan`）、`webdav.env`、Caddy 配置、网盘对象 |
 
-脚本不做、需要你手动完成的两件事：替换配置里的占位口令哈希、以运行用户执行 `bdpan login`
-（见第 2 节）。命令细节用 `scripts/deploy.sh --help` / `scripts/uninstall.sh --help` 查看。
+脚本不做、需要你手动完成的事：替换配置里的占位口令哈希；按 1.1 准备 OpenList 专用用户并按
+3.2 创建 `/etc/netdisk-lfs/webdav.env`（默认 webdav 后端必需）；使用或切回 bdpan 时以运行
+用户执行 `bdpan login`（见第 2 节）。脚本首次安装后若口令文件未就绪，服务会按默认 webdav
+配置启动失败；补齐 `webdav.env` 后 `sudo systemctl restart netdisk-lfs` 即可。
+命令细节用 `scripts/deploy.sh --help` / `scripts/uninstall.sh --help` 查看。
 
 ## 13. 账户与权限
 
@@ -523,7 +800,8 @@ sudo sqlite3 /var/lib/netdisk-lfs/accounts.db \
 - 从「纯 config 账户」升级：现有用户继续可用，首次登录自动升级为 Argon2id；建议把
   `maintainer` 改成 `admin` 并重启。完整步骤见 [accounts.md](accounts.md) 第 11 节。
 - 回滚到不认识 `[accounts]` 的旧二进制前，先注释掉该段（配置是 `deny_unknown_fields`，
-  否则启动失败）；`accounts.db` 可以留在原地，旧版本不读它。
+  否则启动失败）；`accounts.db` 可以留在原地，旧版本不读它。若旧二进制也不认识嵌套的
+  `[storage.bdpan]`/`[storage.webdav]`，还要按第 9 节恢复旧版扁平 `[storage]`。
 
 ### 13.5 浏览器登录排障
 

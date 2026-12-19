@@ -1,8 +1,8 @@
 # 测试目录约定
 
-本仓库的集成测试按域拆成三个 Cargo test crate，共享 `tests/common/` 下的 helper 与
-fake。默认测试**只访问回环地址与本机临时目录，不访问外网、真实网盘或真实 `bdpan`**；
-真实后端验收单独放在 `tests/live/`，默认不运行。
+本仓库的测试按域拆成三个 Cargo test crate（`unit`、`integration`、`live`），共享
+`tests/common/` 下的 helper 与 fake。默认测试**只访问回环地址与本机临时目录，不访问外网、
+真实网盘/OpenList 或真实 `bdpan`**；真实后端验收单独放在 `tests/live/`，默认不运行。
 
 ```text
 tests/
@@ -22,8 +22,10 @@ tests/
     cas_contract.rs          CasStore<FakeBlobStore> 的同一套契约
     bdpan_store.rs           BdpanClient / BdpanStore / BdpanBlobStore + 桩脚本
     cache_behavior.rs        LRU 缓存与 Range 下载行为
+    resume.rs                下载断点续传：直接/分片对象跨请求 Range、.part 保留与清理
     accounts_store.rs        SQLite 账户库与口令原语
     config_example.rs        config.toml.example 可被真实解析器加载
+    config.rs                WebdavConfig 到 WebdavClientConfig 的映射与 Debug 脱敏
     fake_blob.rs             FakeBlobStore 故障注入冒烟
     fake_webdav.rs           FakeWebdav 方法/Range/鉴权/故障冒烟
   integration/
@@ -49,6 +51,9 @@ tests/
   可复用用例放在 `contract.rs`，由 `unit` 里的 `#[tokio::test]` 包装调用。
 - 不再新增顶层 `tests/*.rs` 集成测试（每个文件都会变成独立 test crate，重复编译且
   无法共享 helper）；优先放进 `unit/` 或 `integration/`。
+- **已知遗留**：`tests/webdav_client.rs` 仍在 `tests/` 根目录，是目录重构前的独立
+  test crate（22 个 WebDAV 客户端用例，自带 127.0.0.1 fake 服务）；尚未迁入 `unit/`
+  或 `common`，后续单独迁移。不要把它当作新测试的布局范例。
 
 ## 共享 helper（`tests/common/mod.rs`）
 
