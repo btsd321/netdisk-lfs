@@ -38,6 +38,19 @@ pub enum BlobError {
         #[source]
         source: Option<Box<dyn Error + Send + Sync>>,
     },
+    /// 传输被暂时性故障中断（网络、超时、429/5xx、响应体截断等），可重试或续传。
+    ///
+    /// 对 `get_file`，`dest` 里已经写好的内容仍是有效前缀，下一次调用可以从它的
+    /// 长度继续；`NotFound`、永久 4xx、内容哈希不符等不属于此变体，调用方应丢弃
+    /// 未完成的本地文件。
+    #[error("存储后端暂时中断，可重试：{message}")]
+    Interrupted {
+        /// 已解析成人类可读形式的中断原因。
+        message: String,
+        /// 原始错误，保留 source 链供排查。
+        #[source]
+        source: Option<Box<dyn Error + Send + Sync>>,
+    },
     /// 与操作相关的本地文件失败（如上传源不可读、下载目标不可写）。
     #[error("本地文件 {path} 操作失败")]
     Io {
@@ -85,7 +98,9 @@ pub trait BlobStore: Send + Sync {
     ///
     /// `expected_size` 是远端文件大小，供实现推导超时或规划续传，不用于内容校验；
     /// 实现可以复用 `dest` 已有前缀做续传，但成功时 `dest` 必须与远端内容一致。
-    /// 远端不存在返回 [`BlobError::NotFound`]；`dest` 的父目录由调用方创建。
+    /// 远端不存在返回 [`BlobError::NotFound`]；可续传的传输中断返回
+    /// [`BlobError::Interrupted`]，此时 `dest` 中已写入的前缀必须保持可继续下载；
+    /// 其余失败不保证前缀有效。`dest` 的父目录由调用方创建。
     fn get_file<'a>(
         &'a self,
         path: &'a str,

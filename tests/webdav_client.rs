@@ -416,7 +416,7 @@ async fn given_content_range_end_not_below_total_when_get_then_unexpected() {
 }
 
 #[tokio::test]
-async fn given_206_body_shorter_than_content_range_when_get_then_unexpected() {
+async fn given_206_body_shorter_than_content_range_when_get_then_incomplete_and_resumable() {
     let server = FakeServer::start(|_| range_response("bytes 5-9/10", b"5678".to_vec())).await;
     let temp = TempDir::new("short-range-body");
     let dest = temp.path().join("object.part");
@@ -428,8 +428,9 @@ async fn given_206_body_shorter_than_content_range_when_get_then_unexpected() {
         .await
         .expect_err("响应体短于 Content-Range 应报错");
 
-    assert!(matches!(err, WebdavError::Unexpected { .. }), "实际错误：{err}");
+    assert!(matches!(err, WebdavError::Incomplete { .. }), "实际错误：{err}");
     assert!(!err.is_retryable());
+    assert!(err.is_resumable());
     assert_eq!(server.requests().len(), 1);
 }
 

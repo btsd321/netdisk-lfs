@@ -13,7 +13,8 @@
 //!   真正下载，其余排队后二次检查命中。等待者被丢弃只是取消它的排队，不影响在途
 //!   fetch；持锁者被丢弃时锁自动释放、下一个请求重下，`.part` 由守卫与启动扫描兜底
 //!   （取消安全）；
-//! - **要么完整要么不存在**：下载写 `<oid>.part`，校验通过才 `rename` 到最终路径。
+//! - **要么完整要么不存在**：下载写固定的 `<oid>.part`，校验通过才 `rename` 到最终
+//!   路径；可续传失败保留 `.part` 供下一次请求按 Range 继续，不可续传失败删除。
 //!
 //! 另有一组只读计数器（[`Cache::hits_total`] / [`Cache::misses_total`] /
 //! [`Cache::evictions_total`]）供 `/metrics` 观测：只做 `Relaxed` 累加，不参与任何
@@ -305,14 +306,20 @@ impl Cache {
 
     /// 取一个对象：命中直接返回；未命中则在同一 oid 上**只触发一次** `fetch`。
     ///
-    /// `fetch` 收到中转文件路径（`<oid>.part`，降级模式下在系统临时目录），负责把
-    /// 对象写进去；写成功后本函数负责校验大小、`rename` 进缓存、记账并按预算驱逐。
-    /// 哈希校验不在这里重复：`ObjectStore::fetch` 的契约就是「完成后 `dest` 的
-    /// sha256 必须等于 oid」，两处各算一遍只是浪费一遍 4 GiB 的读。
+    /// `fetch` 收到固定的中转文件路径（`<oid>.part`，降级模式下在系统临时目录），
+    /// 负责把对象写进去；写成功后本函数负责校验大小、`rename` 进缓存、记账并按预算
+    /// 驱逐。哈希校验不在这里重复：`ObjectStore::fetch` 的契约就是「完成后 `dest`
+    /// 的 sha256 必须等于 oid」，两处各算一遍只是浪费一遍 4 GiB 的读。
+    ///
+    /// 同一条路径跨请求复用：下一次未命中时 `fetch` 看到的是上次保留的 `.part`，
+    /// 后端可从它的长度续传。只有 [`StoreError::is_resumable`] 为真的失败会保留
+    /// `.part`；其它失败（404、哈希不符、损坏清单、永久 4xx 等）立即删除，避免脏
+    /// 前缀被下次请求复用。`.part` 永远不会进入缓存索引或当命中返回。
     ///
     /// # Errors
-    /// `fetch` 的失败原样返回（后端错误、哈希不符、IO 失败）。失败时不留中转文件，
-    /// 也不会在缓存里留下任何索引项——404 之类的结果不会被缓存成负面结果。
+    /// `fetch` 的失败原样返回（后端错误、哈希不符、IO 失败）。不可续传失败不留中转
+    /// 文件，可续传失败保留 `.part`；两种失败都不会在缓存里留下索引项——404 之类
+    /// 的结果不会被缓存成负面结果。
     pub async fn fetch_once<F, Fut>(&self, oid: &Oid, fetch: F) -> Result<CachedFile, StoreError>
     where
         F: FnOnce(PathBuf) -> Fut + Send,
@@ -331,7 +338,9 @@ impl Cache {
             return Ok(CachedFile::Cached(path));
         }
 
-        let part = self.part_path(oid);
+        // 固定中转路径：可续传失败后保留的 `.part` 会被下一次 fetch 在同一路径上
+        // 复用，后端才能按本地长度发 Range 续传。
+        let part = self.resume_part_path(oid);
         let part = match self.ensure_part_parent(&part).await {
             Ok(()) => part,
             Err(error) => {
@@ -341,7 +350,7 @@ impl Cache {
                     error = %error,
                     "缓存中转目录不可用，本次改走临时目录直通"
                 );
-                let fallback = self.transient_part_path(oid);
+                let fallback = self.fallback_resume_part_path(oid);
                 self.ensure_part_parent(&fallback)
                     .await
                     .map_err(|error| StoreError::io(&fallback, error))?;
@@ -349,12 +358,18 @@ impl Cache {
             },
         };
         let guard = PartFile::new(part.clone());
-        fetch(part.clone()).await?;
+        if let Err(error) = fetch(part.clone()).await {
+            if error.is_resumable() {
+                // 可续传失败：保留 `.part` 给下一次请求续传，解除守卫的 Drop 删除。
+                guard.keep();
+            }
+            return Err(error);
+        }
         let size = fs::metadata(&part).await.map_err(|error| StoreError::io(&part, error))?.len();
 
         // 降级模式：不建索引，直接把中转文件交出去（由调用方在响应结束后删除）。
         if !self.inner.enabled {
-            return Ok(CachedFile::Transient(guard.hand_over()));
+            return Ok(self.hand_over(guard).await);
         }
 
         // 单个对象比整个预算还大：缓存它只会立刻把自己驱逐掉，不如直通返回。
@@ -366,7 +381,7 @@ impl Cache {
                 max_bytes = self.inner.max_bytes,
                 "对象大于缓存预算，本次直通返回且不入缓存"
             );
-            return Ok(CachedFile::Transient(guard.hand_over()));
+            return Ok(self.hand_over(guard).await);
         }
 
         let target = self.path(oid);
@@ -380,7 +395,7 @@ impl Cache {
                 error = %error,
                 "rename 进缓存失败，本次直通返回"
             );
-            return Ok(CachedFile::Transient(guard.hand_over()));
+            return Ok(self.hand_over(guard).await);
         }
         // rename 已把文件移走，Drop 只会在旧路径上删一个不存在的文件（NotFound 静默）。
         drop(guard);
@@ -425,23 +440,44 @@ impl Cache {
         report
     }
 
-    /// 中转文件路径。
+    /// 可续传的固定中转文件路径：正常模式与最终对象同目录（同目录 `rename` 原子），
+    /// 降级/回退模式落到 [`transient_dir`] 专用子目录，由启动清理覆盖。
     ///
-    /// 正常模式与最终对象同目录（同目录 `rename` 才是原子的），文件名追加进程内
-    /// 序号：`Transient` 结果（超预算/降级/rename 失败）会一直活到响应体发送完毕，
-    /// 若与下一次同 oid 下载同名，后者的 `create` 会截断前者正在发送的内容。
-    /// 降级模式落到 [`transient_dir`] 专用子目录，由启动清理覆盖。
-    fn part_path(&self, oid: &Oid) -> PathBuf {
+    /// 固定名字是为了让可续传失败保留的 `.part` 在下一次请求中被复用；成功或交出
+    /// 文件前会 rename 成带序号的名字，避免正在发送的 `Transient` 文件与新下载冲突。
+    fn resume_part_path(&self, oid: &Oid) -> PathBuf {
         if self.inner.enabled {
-            self.path(oid).with_extension(format!("{}.{PART_EXTENSION}", next_part_seq()))
+            self.path(oid).with_extension(PART_EXTENSION)
         } else {
-            self.transient_part_path(oid)
+            self.fallback_resume_part_path(oid)
         }
     }
 
-    /// 降级/回退的中转文件路径：专用临时子目录 + 唯一序号。
-    fn transient_part_path(&self, oid: &Oid) -> PathBuf {
-        transient_dir().join(format!("{oid}.{}.{PART_EXTENSION}", next_part_seq()))
+    /// 缓存目录不可用时的固定中转路径（系统临时目录下的专用子目录）。
+    fn fallback_resume_part_path(&self, oid: &Oid) -> PathBuf {
+        transient_dir().join(format!("{oid}.{PART_EXTENSION}"))
+    }
+
+    /// 把已完成的中转文件改名为本次响应私有的唯一文件并交出所有权。
+    ///
+    /// 固定 `.part` 名字会在下一个同 oid 请求里被复用；`Transient` 结果却会一直活到
+    /// 响应体发送完毕，因此必须先 rename 到带序号的名字，不能把固定路径直接交出去。
+    async fn hand_over(&self, guard: PartFile) -> CachedFile {
+        let source = guard.path().to_path_buf();
+        let target = source.with_extension(format!("{}.{PART_EXTENSION}", next_part_seq()));
+        match fs::rename(&source, &target).await {
+            Ok(()) => CachedFile::Transient(guard.hand_over_with(target)),
+            Err(error) => {
+                // 缓存侧失败不能把已经下载好的对象变成请求错误；原文件仍在，直接
+                // 交出它（此时无法再用唯一名字规避并发，属于本地文件系统故障边界）。
+                tracing::warn!(
+                    path = %source.display(),
+                    error = %error,
+                    "下载中转文件改名为响应私有文件失败，直接交出原文件"
+                );
+                CachedFile::Transient(guard.hand_over())
+            },
+        }
     }
 
     /// 确保中转文件的父目录存在。
@@ -506,32 +542,52 @@ fn collect_over_budget(index: &mut LruIndex, max_bytes: u64) -> Vec<(Oid, u64)> 
 /// 下载中转文件的守卫。
 ///
 /// 成功路径上 `rename` 把文件移走，之后 Drop 只是删一个不存在的路径（NotFound 静默）；
-/// 失败或 future 被取消（客户端断连）时由 Drop 尽力删除。删不掉可以放心留给启动扫描：
-/// 中转文件名带进程内序号，数量上限是进程生命周期内的请求数，启动清理会删掉超龄的
-/// `*.part`。这里不在 Drop 里做 IO 等待——中转文件只在本请求内部使用，不存在 B5
-/// 上传缓冲那种「句柄被延迟关闭」的竞态，因此不需要 `spawn_blocking` 重试。
+/// 不可续传失败或 future 被取消（客户端断连）时由 Drop 尽力删除；可续传失败显式
+/// [`keep`](Self::keep) 解除删除以保留 `.part`。删不掉可以放心留给启动扫描：中转文件
+/// 都带 `.part` 后缀、数量受请求量约束，启动清理会删掉超龄的残留。这里不在 Drop 里做
+/// IO 等待——中转文件只在本请求内部使用，不存在 B5 上传缓冲那种「句柄被延迟关闭」的
+/// 竞态，因此不需要 `spawn_blocking` 重试。
 struct PartFile {
     /// 中转文件路径。
     path: PathBuf,
+    /// 是否仍由 Drop 负责删除；保留 `.part` 或交出所有权前置为 `false`。
+    armed: bool,
 }
 
 impl PartFile {
     /// 绑定一个待清理路径（文件可以还不存在）。
     fn new(path: PathBuf) -> Self {
-        Self { path }
+        Self { path, armed: true }
+    }
+
+    /// 中转文件路径。
+    fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// 可续传失败：保留文件，解除 Drop 删除。
+    fn keep(mut self) {
+        self.armed = false;
     }
 
     /// 交出所有权：调用方（超预算直通/降级模式）负责在响应结束后删除。
-    fn hand_over(self) -> PathBuf {
-        let path = self.path.clone();
-        // 不能只靠 Drop：`Drop` 会删掉刚交给调用方的文件。禁止析构是唯一办法。
-        std::mem::forget(self);
+    fn hand_over(mut self) -> PathBuf {
+        self.armed = false;
+        self.path.clone()
+    }
+
+    /// 交出改名后的所有权：调用方删除新路径，Drop 不再删除旧路径。
+    fn hand_over_with(mut self, path: PathBuf) -> PathBuf {
+        self.armed = false;
         path
     }
 }
 
 impl Drop for PartFile {
     fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
         match std::fs::remove_file(&self.path) {
             Ok(()) => {},
             Err(error) if error.kind() == ErrorKind::NotFound => {},
