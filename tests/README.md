@@ -138,10 +138,10 @@ tests/
 `tests/common/contract.rs` 提供只依赖公开 `ObjectStore` API 的用例：
 `roundtrip`、`idempotent_put`、`missing_exists_none`、`missing_fetch_not_found`、
 `dirty_put_rejected`、`delete_missing_idempotent`、`quota_used_matches_objects`、
-`quota_unimplemented`。`unit/store_contract.rs`（`FakeStore`）与
-`unit/cas_contract.rs`（`CasStore<FakeBlobStore>`）调用同一组函数；其它
-`ObjectStore` 实现也可以直接包装调用，后端特有断言（原始落点、调用次数）留在各自的
-测试包装里。
+`quota_unimplemented`。`unit/store_contract.rs`（`FakeStore`）调用整组共享用例；
+`unit/cas_contract.rs`（`CasStore<FakeBlobStore>`）复用除脏文件外的用例，脏文件
+用例直接调用 `put`、先断言后端调用记录为空再探测 `exists`。其它 `ObjectStore` 实现
+也可以直接包装调用，后端特有断言（原始落点、调用次数）留在各自的测试包装里。
 
 ## 真实后端测试门禁（`tests/live/`）
 

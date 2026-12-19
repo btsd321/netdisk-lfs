@@ -1,15 +1,15 @@
-//! `CasStore<FakeBlobStore>` 的存储契约测试：与 `FakeStore` 共用
-//! `common::contract` 的同一套用例，并验证 `CasStore` 在后端的原始落点。
+//! `CasStore<FakeBlobStore>` 的存储契约测试：除需要直接观察后端调用记录的脏文件
+//! 用例外，复用 `common::contract` 的用例，并验证 `CasStore` 在后端的原始落点。
 //!
 //! 分片、续传等进阶契约不在本文件范围内。
 
 use std::sync::Arc;
 
 use netdisk_lfs::store::CasStore;
-use netdisk_lfs::{ObjectStore, object_path};
+use netdisk_lfs::{ObjectStore, StoreError, object_path};
 
 use crate::common::fake::blob::FakeBlobStore;
-use crate::common::{TempDir, contract, fixture};
+use crate::common::{TempDir, contract, fixture, sha256_hex};
 
 const OBJECTS_ROOT: &str = "/lfs";
 const TMP_ROOT: &str = "/lfs/tmp";
@@ -56,25 +56,34 @@ async fn given_fake_blob_when_cas_store_fetch_unknown_oid_then_not_found() {
     contract::missing_fetch_not_found(&store).await;
 }
 
-/// 脏源文件在 put 时被哈希校验拒绝，且只允许契约自身的存在性探测触达后端。
+/// 脏源文件在 `CasStore::put` 的哈希校验阶段被拒绝：`put` 返回 `HashMismatch` 且
+/// 不触达后端，随后 `exists` 返回 `None`，最终路径与中转路径均无对象。
 #[tokio::test]
 async fn given_fake_blob_when_cas_store_put_dirty_file_then_rejected_before_backend() {
+    let dir = TempDir::new("netdisk-lfs-cas-contract-dirty");
+    let (oid, _) = fixture(dir.path(), "clean.bin", b"clean").await;
+    let dirty = dir.write_bytes("dirty.bin", b"dirty");
+    let expected_actual = sha256_hex(b"dirty");
     let blob = seeded_blob();
     let store = CasStore::new(blob.clone(), OBJECTS_ROOT, TMP_ROOT);
 
-    let oid = contract::dirty_put_rejected(&store).await;
+    let err = store.put(&oid, &dirty).await.expect_err("哈希不符应被拒绝");
 
+    assert!(
+        matches!(
+            &err,
+            StoreError::HashMismatch { oid: mismatch_oid, actual }
+                if mismatch_oid == &oid && actual == &expected_actual
+        ),
+        "实际错误：{err}"
+    );
+    assert!(blob.calls().is_empty(), "脏文件 put 本身不得触达后端，实际调用：{:?}", blob.calls());
+    assert!(store.exists(&oid).await.expect("探测不算错误").is_none(), "脏内容不得落最终路径");
     assert!(
         !blob.has_file(&format!("{OBJECTS_ROOT}/{}", object_path(&oid))),
         "脏内容不得落最终远端路径"
     );
     assert!(!blob.has_file(&format!("{TMP_ROOT}/{oid}")), "脏内容不得落中转路径");
-    let calls = blob.calls();
-    assert_eq!(
-        calls,
-        vec![format!("stat {OBJECTS_ROOT}/{}", object_path(&oid))],
-        "脏内容 put 不得触达后端；只允许契约自身回读探测产生一次 stat"
-    );
 }
 
 /// 删除不存在的 oid 在 `CasStore<FakeBlobStore>` 上幂等成功。
