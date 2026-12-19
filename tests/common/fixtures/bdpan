@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# bdpan CLI 的测试桩（tests/fixtures/bdpan）：复刻 2026-11-24 实测到的 3.8.9 语义，
+# bdpan CLI 的测试桩（tests/common/fixtures/bdpan）：复刻 2026-11-24 实测到的 3.8.9 语义，
 # 把「远端」映射到 $FAKE_BDPAN_ROOT 指定的本地目录，绝不可能碰到真实网盘。
 #
 # 复刻的关键行为（见 .agents/specs/storage.md）：

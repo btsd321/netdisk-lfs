@@ -10,15 +10,15 @@ use axum::Router;
 use axum::body::Body;
 use axum::http::header;
 use axum::http::{HeaderMap, Method, Request, StatusCode};
-use base64::Engine;
-use base64::engine::general_purpose::STANDARD as BASE64;
 use http_body_util::BodyExt;
 use netdisk_lfs::{
     AccountsConfig, AppState, AuthConfig, CacheConfig, Config, FakeStore, ObjectStore, Oid, Role,
-    RuntimeEnv, ServerConfig, Sha256Writer, StorageConfig, UserConfig, router,
+    RuntimeEnv, ServerConfig, StorageConfig, UserConfig, router,
 };
 use serde_json::{Value, json};
 use tower::ServiceExt;
+
+use crate::common::{basic_header, header_str, sha256_hex};
 
 const BATCH_PATH: &str = "/lfs/objects/batch";
 const LFS_MEDIA_TYPE: &str = "application/vnd.git-lfs+json";
@@ -78,12 +78,6 @@ impl TestApp {
     }
 }
 
-fn sha256_hex(input: &[u8]) -> String {
-    let mut writer = Sha256Writer::new();
-    writer.update(input);
-    writer.finish()
-}
-
 fn config_with_users(users: &[(&str, Role)]) -> Config {
     let mut auth_users = BTreeMap::new();
     for (name, role) in users {
@@ -115,10 +109,6 @@ fn config_with_users(users: &[(&str, Role)]) -> Config {
         runtime_env: RuntimeEnv::Dev,
         data_dir: None,
     }
-}
-
-fn basic_header(username: &str, password: &str) -> String {
-    format!("Basic {}", BASE64.encode(format!("{username}:{password}")))
 }
 
 fn request(
@@ -158,13 +148,6 @@ fn batch_body(operation: &str, objects: &[Value]) -> String {
 /// 构造一个固定字符的 oid，用于「必然不存在于 FakeStore」的对象。
 fn missing_oid(hex_char: char) -> Oid {
     Oid::parse(&hex_char.to_string().repeat(64)).expect("合法 oid")
-}
-
-fn header_str<'a>(headers: &'a HeaderMap, name: &str) -> &'a str {
-    headers
-        .get(name)
-        .and_then(|value| value.to_str().ok())
-        .unwrap_or_else(|| panic!("缺少响应头 {name}"))
 }
 
 /// 断言错误体符合 api.md：LFS 媒体类型、message 非空、request id 与响应头一致。

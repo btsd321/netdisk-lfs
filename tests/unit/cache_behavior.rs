@@ -20,16 +20,16 @@ use axum::Router;
 use axum::body::Body;
 use axum::http::header;
 use axum::http::{HeaderMap, HeaderValue, Method, Request, StatusCode};
-use base64::Engine;
-use base64::engine::general_purpose::STANDARD as BASE64;
 use http_body_util::BodyExt;
 use netdisk_lfs::store::StoreFuture;
 use netdisk_lfs::{
     AccountsConfig, AppState, AuthConfig, Cache, CacheConfig, Config, FakeStore, ObjectMeta,
-    ObjectStore, Oid, Quota, Role, RuntimeEnv, ServerConfig, Sha256Writer, StorageConfig,
-    StoreError, UserConfig, router, transient_dir,
+    ObjectStore, Oid, Quota, Role, RuntimeEnv, ServerConfig, StorageConfig, StoreError, UserConfig,
+    router, transient_dir,
 };
 use tower::ServiceExt;
+
+use crate::common::{basic_header, header_str, sha256_hex};
 
 const LFS_MEDIA_TYPE: &str = "application/vnd.git-lfs+json";
 const AUTH_CHALLENGE: &str = "Basic realm=\"netdisk-lfs\"";
@@ -169,16 +169,6 @@ impl TestApp {
     }
 }
 
-fn sha256_hex(input: &[u8]) -> String {
-    let mut writer = Sha256Writer::new();
-    writer.update(input);
-    writer.finish()
-}
-
-fn basic_header(username: &str, password: &str) -> String {
-    format!("Basic {}", BASE64.encode(format!("{username}:{password}")))
-}
-
 fn test_config(data_dir: &Path, cache_max_bytes: u64) -> Config {
     let mut auth_users = BTreeMap::new();
     for (name, role) in USERS {
@@ -207,14 +197,6 @@ fn test_config(data_dir: &Path, cache_max_bytes: u64) -> Config {
         runtime_env: RuntimeEnv::Dev,
         data_dir: Some(data_dir.to_path_buf()),
     }
-}
-
-/// 头值；缺失直接 panic，避免断言静默跳过。
-fn header_str<'a>(headers: &'a HeaderMap, name: &str) -> &'a str {
-    headers
-        .get(name)
-        .and_then(|value| value.to_str().ok())
-        .unwrap_or_else(|| panic!("缺少响应头 {name}"))
 }
 
 /// 递归收集目录下的 `.part` 文件：缓存对象不带该后缀。
