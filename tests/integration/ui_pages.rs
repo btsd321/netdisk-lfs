@@ -9,7 +9,6 @@
 
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU32, Ordering};
 
 use axum::Router;
 use axum::body::Body;
@@ -25,43 +24,23 @@ use netdisk_lfs::{
 };
 use tower::ServiceExt;
 
+use crate::common::TempDir;
+
 const TEST_HOST: &str = "lfs.test";
 const PASSWORD: &str = "correct horse battery";
-
-/// 每个用例一个临时目录；Drop 时连同 SQLite 的 `-wal` / `-shm` 一起删除。
-struct Workspace {
-    path: PathBuf,
-}
-
-impl Workspace {
-    fn new() -> Self {
-        static SEQ: AtomicU32 = AtomicU32::new(0);
-        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
-        let path =
-            std::env::temp_dir().join(format!("netdisk-lfs-ui-pages-{}-{seq}", std::process::id()));
-        std::fs::create_dir(&path).expect("创建临时目录");
-        Self { path }
-    }
-}
-
-impl Drop for Workspace {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.path);
-    }
-}
 
 /// 测试应用：账户库 + 两个 config 用户（`root` 管理员、`alice` 读写）。
 struct TestApp {
     router: Router,
     state: AppState,
     store: Arc<UserStore>,
-    _workspace: Workspace,
+    _workspace: TempDir,
 }
 
 impl TestApp {
     fn new() -> Self {
-        let workspace = Workspace::new();
-        let db = workspace.path.join("accounts.db");
+        let workspace = TempDir::new("netdisk-lfs-ui-pages");
+        let db = workspace.path().join("accounts.db");
         let store = Arc::new(UserStore::open(&db).expect("账户库应能打开"));
         let mut config = base_config(db);
         add_config_user(&mut config, "root", Role::Admin);

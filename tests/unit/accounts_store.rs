@@ -4,46 +4,19 @@
 //! 角色与状态读写、用户名大小写重复、非法用户名、Argon2id 哈希与校验、口令策略、
 //! 分页与状态过滤、登录时间、管理员计数、schema 版本与删除。
 
-use std::path::PathBuf;
-use std::sync::atomic::{AtomicU32, Ordering};
-
 use netdisk_lfs::{
     AccountError, Role, StatusCounts, UserStatus, UserStore, hash_password, validate_password,
     verify_password,
 };
 
-/// 每个用例一个临时目录；Drop 时连同 SQLite 的 `-wal` / `-shm` 一起删除。
-struct Workspace {
-    path: PathBuf,
-}
-
-impl Workspace {
-    fn new() -> Self {
-        static SEQ: AtomicU32 = AtomicU32::new(0);
-        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
-        let path =
-            std::env::temp_dir().join(format!("netdisk-lfs-accounts-{}-{seq}", std::process::id()));
-        std::fs::create_dir(&path).expect("创建临时目录");
-        Self { path }
-    }
-
-    fn db(&self) -> PathBuf {
-        self.path.join("accounts.db")
-    }
-}
-
-impl Drop for Workspace {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.path);
-    }
-}
+use crate::common::TempDir;
 
 /// 创建账户时使用的占位哈希：store 不解析哈希，只有口令用例需要真实 Argon2。
 const PASSWORD_HASH: &str = "$argon2id$v=19$m=19456,t=2,p=1$c29tZXNhbHRzb21lc2FsdA$cGxhY2Vob2xkZXI";
 
 /// 打开账户库；失败即测试失败，避免后续断言静默跳过。
-fn open(workspace: &Workspace) -> UserStore {
-    UserStore::open(&workspace.db()).expect("账户库应能打开")
+fn open(workspace: &TempDir) -> UserStore {
+    UserStore::open(&workspace.path().join("accounts.db")).expect("账户库应能打开")
 }
 
 /// 用占位哈希创建一个账户。
@@ -56,8 +29,8 @@ async fn create(store: &UserStore, username: &str, role: Role, status: UserStatu
 
 #[tokio::test]
 async fn given_new_path_when_open_then_creates_db_and_reopen_keeps_user() {
-    let workspace = Workspace::new();
-    let db = workspace.path.join("nested").join("accounts.db");
+    let workspace = TempDir::new("netdisk-lfs-accounts");
+    let db = workspace.path().join("nested").join("accounts.db");
 
     let store = UserStore::open(&db).expect("应创建父目录与账户库");
     assert!(db.exists(), "账户库文件应已创建");
@@ -81,7 +54,7 @@ async fn given_new_path_when_open_then_creates_db_and_reopen_keeps_user() {
 
 #[tokio::test]
 async fn given_role_and_status_changes_when_update_then_read_back() {
-    let workspace = Workspace::new();
+    let workspace = TempDir::new("netdisk-lfs-accounts");
     let store = open(&workspace);
     create(&store, "alice", Role::Readwrite, UserStatus::Active).await;
 
@@ -95,7 +68,7 @@ async fn given_role_and_status_changes_when_update_then_read_back() {
 
 #[tokio::test]
 async fn given_case_variant_username_when_create_then_duplicate() {
-    let workspace = Workspace::new();
+    let workspace = TempDir::new("netdisk-lfs-accounts");
     let store = open(&workspace);
     create(&store, "Alice", Role::Readwrite, UserStatus::Active).await;
 
@@ -113,7 +86,7 @@ async fn given_case_variant_username_when_create_then_duplicate() {
 
 #[tokio::test]
 async fn given_illegal_username_when_create_or_get_then_invalid_username() {
-    let workspace = Workspace::new();
+    let workspace = TempDir::new("netdisk-lfs-accounts");
     let store = open(&workspace);
     let too_long = "a".repeat(33);
 
@@ -164,7 +137,7 @@ async fn given_password_policy_violations_when_validate_then_rejected() {
 
 #[tokio::test]
 async fn given_password_hash_update_when_read_back_then_replaced() {
-    let workspace = Workspace::new();
+    let workspace = TempDir::new("netdisk-lfs-accounts");
     let store = open(&workspace);
     create(&store, "alice", Role::Readwrite, UserStatus::Active).await;
 
@@ -172,7 +145,8 @@ async fn given_password_hash_update_when_read_back_then_replaced() {
     store.update_password_hash("alice", &new_hash).await.expect("改哈希应成功");
 
     // 直接读库确认列已替换：User 不携带哈希，认证路径才需要它。
-    let conn = rusqlite::Connection::open(workspace.db()).expect("只读连接应能打开");
+    let conn =
+        rusqlite::Connection::open(workspace.path().join("accounts.db")).expect("只读连接应能打开");
     let stored: String = conn
         .query_row("SELECT password_hash FROM users WHERE username = 'alice'", [], |row| row.get(0))
         .expect("应能读到哈希");
@@ -181,7 +155,7 @@ async fn given_password_hash_update_when_read_back_then_replaced() {
 
 #[tokio::test]
 async fn given_users_when_list_with_pagination_and_status_then_total_and_slices() {
-    let workspace = Workspace::new();
+    let workspace = TempDir::new("netdisk-lfs-accounts");
     let store = open(&workspace);
     create(&store, "alice", Role::Readwrite, UserStatus::Active).await;
     create(&store, "bob", Role::Readwrite, UserStatus::Active).await;
@@ -214,7 +188,7 @@ async fn given_users_when_list_with_pagination_and_status_then_total_and_slices(
 
 #[tokio::test]
 async fn given_mixed_statuses_when_count_by_status_then_matches_list_totals() {
-    let workspace = Workspace::new();
+    let workspace = TempDir::new("netdisk-lfs-accounts");
     let store = open(&workspace);
 
     let empty = store.count_by_status().await.expect("空库统计应成功");
@@ -249,7 +223,7 @@ async fn given_mixed_statuses_when_count_by_status_then_matches_list_totals() {
 
 #[tokio::test]
 async fn given_never_logged_in_user_when_touch_last_login_then_timestamp_set() {
-    let workspace = Workspace::new();
+    let workspace = TempDir::new("netdisk-lfs-accounts");
     let store = open(&workspace);
     create(&store, "alice", Role::Readwrite, UserStatus::Active).await;
 
@@ -262,7 +236,7 @@ async fn given_never_logged_in_user_when_touch_last_login_then_timestamp_set() {
 
 #[tokio::test]
 async fn given_mixed_admins_when_count_active_admins_then_only_active_admin() {
-    let workspace = Workspace::new();
+    let workspace = TempDir::new("netdisk-lfs-accounts");
     let store = open(&workspace);
     create(&store, "active-admin", Role::Admin, UserStatus::Active).await;
     create(&store, "pending-admin", Role::Admin, UserStatus::Pending).await;
@@ -277,7 +251,7 @@ async fn given_mixed_admins_when_count_active_admins_then_only_active_admin() {
 
 #[tokio::test]
 async fn given_missing_user_when_update_or_delete_then_not_found() {
-    let workspace = Workspace::new();
+    let workspace = TempDir::new("netdisk-lfs-accounts");
     let store = open(&workspace);
 
     for result in [
@@ -294,7 +268,7 @@ async fn given_missing_user_when_update_or_delete_then_not_found() {
 
 #[tokio::test]
 async fn given_existing_user_when_delete_then_gone() {
-    let workspace = Workspace::new();
+    let workspace = TempDir::new("netdisk-lfs-accounts");
     let store = open(&workspace);
     create(&store, "alice", Role::Readwrite, UserStatus::Active).await;
 
@@ -307,8 +281,8 @@ async fn given_existing_user_when_delete_then_gone() {
 
 #[tokio::test]
 async fn given_newer_schema_version_when_open_then_rejected() {
-    let workspace = Workspace::new();
-    let db = workspace.db();
+    let workspace = TempDir::new("netdisk-lfs-accounts");
+    let db = workspace.path().join("accounts.db");
     drop(open(&workspace));
 
     let conn = rusqlite::Connection::open(&db).expect("应能打开账户库");
@@ -325,8 +299,8 @@ async fn given_newer_schema_version_when_open_then_rejected() {
 
 #[test]
 fn given_file_backed_store_when_open_then_path_is_reported() {
-    let workspace = Workspace::new();
-    let db = workspace.db();
+    let workspace = TempDir::new("netdisk-lfs-accounts");
+    let db = workspace.path().join("accounts.db");
 
     let store = UserStore::open(&db).expect("账户库应能打开");
 
@@ -336,7 +310,7 @@ fn given_file_backed_store_when_open_then_path_is_reported() {
 #[tokio::test]
 async fn given_user_when_password_hash_then_phc_string_and_missing_is_none() {
     // 认证路径需要单独取哈希：`User` 故意不带哈希，避免账户视图外流。
-    let workspace = Workspace::new();
+    let workspace = TempDir::new("netdisk-lfs-accounts");
     let store = open(&workspace);
     create(&store, "alice", Role::Readwrite, UserStatus::Active).await;
 

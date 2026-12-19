@@ -10,21 +10,20 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU32, Ordering};
 
 use axum::Router;
 use axum::body::Body;
 use axum::http::{HeaderMap, Method, Request, StatusCode, header};
-use base64::Engine;
-use base64::engine::general_purpose::STANDARD as BASE64;
 use http_body_util::BodyExt;
 use netdisk_lfs::{
     AccountsConfig, AppState, AuthConfig, CacheConfig, Config, FakeStore, ObjectStore,
-    RegistrationPolicy, Role, RuntimeEnv, ServerConfig, Sha256Writer, StorageConfig, UserConfig,
-    UserStatus, UserStore, hash_password, router,
+    RegistrationPolicy, Role, RuntimeEnv, ServerConfig, StorageConfig, UserConfig, UserStatus,
+    UserStore, hash_password, router,
 };
 use serde_json::{Value, json};
 use tower::ServiceExt;
+
+use crate::common::{TempDir, basic_header, sha256_hex};
 
 const TEST_HOST: &str = "lfs.test";
 /// 默认口令：21 个字符，满足 12 位下限。
@@ -33,35 +32,13 @@ const PASSWORD: &str = "correct horse battery";
 const NEW_PASSWORD: &str = "another correct horse";
 const LFS_MEDIA_TYPE: &str = "application/vnd.git-lfs+json";
 
-/// 每个用例一个临时目录；Drop 时连同 SQLite 的 `-wal` / `-shm` 一起删除。
-struct Workspace {
-    path: PathBuf,
-}
-
-impl Workspace {
-    fn new() -> Self {
-        static SEQ: AtomicU32 = AtomicU32::new(0);
-        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir()
-            .join(format!("netdisk-lfs-accounts-http-{}-{seq}", std::process::id()));
-        std::fs::create_dir(&path).expect("创建临时目录");
-        Self { path }
-    }
-}
-
-impl Drop for Workspace {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.path);
-    }
-}
-
 /// 测试应用：router + 与 router 共享的账户库句柄（用来直接改库状态）。
 struct TestApp {
     router: Router,
     /// `None` 表示没有接入账户库（验证 503 行为）。
     store: Option<Arc<UserStore>>,
     /// 临时目录必须比账户库活得久。
-    _workspace: Workspace,
+    _workspace: TempDir,
 }
 
 impl TestApp {
@@ -72,8 +49,8 @@ impl TestApp {
 
     /// 在默认配置上做修改；`tweak` 在打开账户库之后、装配 router 之前执行。
     fn with(tweak: impl FnOnce(&mut Config)) -> Self {
-        let workspace = Workspace::new();
-        let db = workspace.path.join("accounts.db");
+        let workspace = TempDir::new("netdisk-lfs-accounts-http");
+        let db = workspace.path().join("accounts.db");
         let store = Arc::new(UserStore::open(&db).expect("账户库应能打开"));
         let mut config = base_config(db);
         tweak(&mut config);
@@ -84,8 +61,8 @@ impl TestApp {
 
     /// 没有接入账户库的实例：配置里有一个用户，用来验证「认证通过后端点仍 503」。
     fn without_accounts() -> Self {
-        let workspace = Workspace::new();
-        let mut config = base_config(workspace.path.join("accounts.db"));
+        let workspace = TempDir::new("netdisk-lfs-accounts-http");
+        let mut config = base_config(workspace.path().join("accounts.db"));
         add_config_user(&mut config, "legacy", PASSWORD, Role::Readwrite);
         let backend: Arc<dyn ObjectStore> = Arc::new(FakeStore::new());
         let state = AppState::new(backend, Arc::new(config));
@@ -144,21 +121,11 @@ fn base_config(db: PathBuf) -> Config {
     }
 }
 
-fn sha256_hex(input: &[u8]) -> String {
-    let mut writer = Sha256Writer::new();
-    writer.update(input);
-    writer.finish()
-}
-
 fn add_config_user(config: &mut Config, name: &str, password: &str, role: Role) {
     config.auth.users.insert(
         name.to_owned(),
         UserConfig { password_sha256: sha256_hex(password.as_bytes()), role },
     );
-}
-
-fn basic_header(username: &str, password: &str) -> String {
-    format!("Basic {}", BASE64.encode(format!("{username}:{password}")))
 }
 
 fn request(

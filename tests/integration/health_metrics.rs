@@ -1,6 +1,6 @@
 //! `/healthz` 与 `/metrics` 的行为测试。
 //!
-//! 探活走 `tests/fixtures/bdpan` 桩：`whoami` 成功、报登录态失效、可执行文件不存在
+//! 探活走 `tests/common/fixtures/bdpan` 桩：`whoami` 成功、报登录态失效、可执行文件不存在
 //! 三种情形都能手工构造，任何用例都不碰真实网盘，也不调用真实 `bdpan`。
 //!
 //! 覆盖的契约（`specs/api.md`「端点」+ `specs/architecture.md`「失败模式」）：
@@ -8,78 +8,47 @@
 //! `/metrics` 的六个指标名与取值来源。
 
 use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
 use axum::Router;
-use axum::body::Body;
-use axum::http::header;
-use axum::http::{HeaderMap, Method, Request, StatusCode};
-use base64::Engine;
-use base64::engine::general_purpose::STANDARD as BASE64;
+use axum::http::{Method, StatusCode};
 use http_body_util::BodyExt;
 use netdisk_lfs::{
-    AccountsConfig, AppState, AuthConfig, BdpanClient, BdpanClientConfig, BdpanProbe, Cache,
-    CacheConfig, Config, FakeStore, ObjectStore, Oid, RetryPolicy, Role, RuntimeEnv, ServerConfig,
-    Sha256Writer, StorageConfig, UserConfig, router,
+    AccountsConfig, AppState, AuthConfig, BdpanClient, BdpanProbe, Cache, CacheConfig, Config,
+    FakeStore, ObjectStore, Oid, RetryPolicy, Role, RuntimeEnv, ServerConfig, StorageConfig,
+    UserConfig, router,
 };
 use serde_json::{Value, json};
 use tower::ServiceExt;
+
+use crate::common::fake::bdpan::{FakeBdpan, REMOTE_OBJECTS_ROOT, REMOTE_TMP_ROOT, fixture_bin};
+use crate::common::{basic_header, header_str, request, sha256_hex};
 
 const PASSWORD: &str = "s3cret";
 const MAX_OBJECT_BYTES: u64 = 1_048_576;
 const CACHE_MAX_BYTES: u64 = 4 * 1024 * 1024;
 
-/// 桩脚本路径（编译期确定，不依赖运行时工作目录）。
-fn fixture_bin() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/bdpan")
-}
-
-fn sha256_hex(input: &[u8]) -> String {
-    let mut writer = Sha256Writer::new();
-    writer.update(input);
-    writer.finish()
-}
-
-fn basic_header(username: &str, password: &str) -> String {
-    format!("Basic {}", BASE64.encode(format!("{username}:{password}")))
-}
-
-fn request(method: Method, uri: &str, auth: Option<&str>) -> Request<Body> {
-    let mut builder = Request::builder().method(method).uri(uri);
-    if let Some(auth) = auth {
-        builder = builder.header(header::AUTHORIZATION, auth);
-    }
-    builder.body(Body::empty()).expect("构造请求")
-}
-
-fn header_str<'a>(headers: &'a HeaderMap, name: &str) -> &'a str {
-    headers
-        .get(name)
-        .and_then(|value| value.to_str().ok())
-        .unwrap_or_else(|| panic!("缺少响应头 {name}"))
-}
-
 /// 一套测试夹具：桩「网盘」根、调用日志、缓存目录与 `FakeStore` 后端。
 struct Fixture {
     store: FakeStore,
+    bdpan: FakeBdpan,
     config: Config,
-    call_log: PathBuf,
 }
 
 impl Fixture {
     fn new() -> Self {
         // FakeStore 自带一个临时根目录；缓存目录挂在它下面，Drop 时一起清理。
         let store = FakeStore::new();
-        let call_log = store.root().join("bdpan-calls.log");
+        let bdpan = FakeBdpan::new();
         let config = test_config(store.root(), max_users());
-        Self { store, config, call_log }
+        Self { store, bdpan, config }
     }
 
     /// 指向桩的探活器；`ttl` 控制结论复用时长，`extra_env` 注入故障开关。
     fn probe(&self, ttl: Duration, extra_env: &[(&str, &str)]) -> BdpanProbe {
-        BdpanProbe::new(self.client(&fixture_bin(), extra_env), ttl)
+        BdpanProbe::new(self.client(fixture_bin().as_path(), extra_env), ttl)
     }
 
     /// 指向任意可执行文件的探活器（用于「CLI 不存在」用例）。
@@ -88,15 +57,7 @@ impl Fixture {
     }
 
     fn client(&self, bin: &Path, extra_env: &[(&str, &str)]) -> BdpanClient {
-        let mut client = BdpanClientConfig::new(bin)
-            .with_timeout(Duration::from_secs(30))
-            .with_retry(RetryPolicy::none())
-            .with_env("FAKE_BDPAN_ROOT", self.store.root().as_os_str().to_owned())
-            .with_env("FAKE_BDPAN_CALL_LOG", self.call_log.as_os_str().to_owned());
-        for (key, value) in extra_env {
-            client = client.with_env(*key, *value);
-        }
-        BdpanClient::new(client)
+        self.bdpan.client_with_bin(bin, Duration::from_secs(30), RetryPolicy::none(), extra_env)
     }
 
     /// 用给定探活器装配 router；缓存索引为空、不扫描目录（`AppState::new` 语义）。
@@ -112,13 +73,7 @@ impl Fixture {
 
     /// 桩记录里某个子命令被调用的次数（没有日志就是 0 次）。
     fn calls(&self, command: &str) -> usize {
-        let Ok(text) = std::fs::read_to_string(&self.call_log) else {
-            return 0;
-        };
-        text.lines()
-            .filter_map(|line| line.split_once('\t'))
-            .filter(|(name, _)| *name == command)
-            .count()
+        self.bdpan.call_count(command)
     }
 
     /// 写一个对象到 FakeStore 并返回 oid（内容寻址：oid 即内容哈希）。
@@ -149,8 +104,8 @@ fn test_config(root: &Path, users: &[(&str, Role)]) -> Config {
             public_base: String::new(),
         },
         storage: StorageConfig {
-            objects_root: "/apps/bdpan/lfs".to_owned(),
-            tmp_root: "/apps/bdpan/lfs/tmp".to_owned(),
+            objects_root: REMOTE_OBJECTS_ROOT.to_owned(),
+            tmp_root: REMOTE_TMP_ROOT.to_owned(),
             bdpan_bin: fixture_bin(),
             max_object_bytes: MAX_OBJECT_BYTES,
             max_bdpan_procs: 1,

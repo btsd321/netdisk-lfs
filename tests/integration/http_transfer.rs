@@ -14,15 +14,15 @@ use axum::Router;
 use axum::body::Body;
 use axum::http::header;
 use axum::http::{HeaderMap, Method, Request, StatusCode};
-use base64::Engine;
-use base64::engine::general_purpose::STANDARD as BASE64;
 use http_body_util::BodyExt;
 use netdisk_lfs::{
     AccountsConfig, AppState, AuthConfig, CacheConfig, Config, FakeStore, ObjectStore, Oid, Role,
-    RuntimeEnv, ServerConfig, Sha256Writer, StorageConfig, UserConfig, router,
+    RuntimeEnv, ServerConfig, StorageConfig, UserConfig, router,
 };
 use serde_json::{Value, json};
 use tower::ServiceExt;
+
+use crate::common::{basic_header, header_str, request, request_with_body, sha256_hex};
 
 const LFS_MEDIA_TYPE: &str = "application/vnd.git-lfs+json";
 const OCTET_STREAM: &str = "application/octet-stream";
@@ -101,12 +101,6 @@ impl TestApp {
     }
 }
 
-fn sha256_hex(input: &[u8]) -> String {
-    let mut writer = Sha256Writer::new();
-    writer.update(input);
-    writer.finish()
-}
-
 fn test_config(data_dir: &Path, max_object_bytes: u64) -> Config {
     let mut auth_users = BTreeMap::new();
     for (name, role) in USERS {
@@ -137,28 +131,12 @@ fn test_config(data_dir: &Path, max_object_bytes: u64) -> Config {
     }
 }
 
-fn basic_header(username: &str, password: &str) -> String {
-    format!("Basic {}", BASE64.encode(format!("{username}:{password}")))
-}
-
 fn object_uri(oid: &Oid) -> String {
     format!("/lfs/objects/{oid}")
 }
 
 fn verify_uri(oid: &Oid) -> String {
     format!("/lfs/objects/{oid}/verify")
-}
-
-fn request(method: Method, uri: &str, auth: Option<&str>) -> Request<Body> {
-    request_with_body(method, uri, auth, Body::empty())
-}
-
-fn request_with_body(method: Method, uri: &str, auth: Option<&str>, body: Body) -> Request<Body> {
-    let mut builder = Request::builder().method(method).uri(uri);
-    if let Some(auth) = auth {
-        builder = builder.header(header::AUTHORIZATION, auth);
-    }
-    builder.body(body).expect("构造请求")
 }
 
 fn verify_request(oid: &Oid, auth: Option<&str>, body: &str) -> Request<Body> {
@@ -168,13 +146,6 @@ fn verify_request(oid: &Oid, auth: Option<&str>, body: &str) -> Request<Body> {
         .headers_mut()
         .insert(header::CONTENT_TYPE, header::HeaderValue::from_static(LFS_MEDIA_TYPE));
     request
-}
-
-fn header_str<'a>(headers: &'a HeaderMap, name: &str) -> &'a str {
-    headers
-        .get(name)
-        .and_then(|value| value.to_str().ok())
-        .unwrap_or_else(|| panic!("缺少响应头 {name}"))
 }
 
 /// 断言错误体符合 api.md：LFS 媒体类型、message 非空、request id 与响应头一致。

@@ -1,75 +1,29 @@
 //! `BdpanClient` / `BdpanStore` 的集成测试。
 //!
-//! bin 一律指向 `tests/fixtures/bdpan` 桩脚本，桩把远端 `/apps/bdpan/...` 映射到临时
-//! 目录——任何用例都不可能碰到真实网盘。故障注入也由桩的环境变量开关驱动，且只通过
-//! `BdpanClientConfig::with_env` 传给子进程，不改本进程环境（并行测试里那是全局竞态）。
+//! bin 一律指向 `tests/common/fixtures/bdpan` 桩脚本，桩把远端 `/apps/bdpan/...`
+//! 映射到临时目录——任何用例都不可能碰到真实网盘。故障注入也由桩的环境变量开关
+//! 驱动，且只通过 `BdpanClientConfig::with_env` 传给子进程，不改本进程环境
+//! （并行测试里那是全局竞态）。
 
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
 use netdisk_lfs::bdpan::BdpanBlobStore;
 use netdisk_lfs::store::{BlobError, BlobStore, Overwrite};
-use netdisk_lfs::{
-    BdpanClient, BdpanClientConfig, BdpanError, BdpanStore, ObjectStore, Oid, RetryPolicy,
-    StoreError, hash_file,
-};
+use netdisk_lfs::{BdpanClient, BdpanError, BdpanStore, ObjectStore, Oid, RetryPolicy, StoreError};
 
-/// 与 `specs/storage.md` 一致的两个远端根；桩负责把它们映射到本地临时目录。
-const REMOTE_OBJECTS_ROOT: &str = "/apps/bdpan/lfs";
-const REMOTE_TMP_ROOT: &str = "/apps/bdpan/lfs/tmp";
-
-/// 防止同进程并发构造的临时目录互相碰撞。
-static TEMP_SEQ: AtomicU32 = AtomicU32::new(0);
-
-/// 集成测试自己的临时目录；离开作用域即清理。
-struct TempDir {
-    path: PathBuf,
-}
-
-impl TempDir {
-    fn new(prefix: &str) -> Self {
-        let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!("{prefix}-{}-{seq}", std::process::id()));
-        fs::create_dir(&path).expect("创建临时目录");
-        Self { path }
-    }
-
-    fn path(&self) -> &Path {
-        &self.path
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        if let Err(err) = fs::remove_dir_all(&self.path) {
-            eprintln!("清理临时目录 {} 失败：{err}", self.path.display());
-        }
-    }
-}
-
-/// 桩脚本路径（编译期确定，不依赖运行时工作目录）。
-fn fixture_bin() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/bdpan")
-}
+use crate::common::fake::bdpan::{FakeBdpan, REMOTE_OBJECTS_ROOT, REMOTE_TMP_ROOT};
 
 /// 一套桩环境：本地「网盘」根、调用日志与临时工作区。
 struct Fixture {
-    dir: TempDir,
-    /// 桩的网盘根：远端 `/apps/bdpan/` 映射到这里。
-    remote: PathBuf,
-    call_log: PathBuf,
+    bdpan: FakeBdpan,
 }
 
 impl Fixture {
     fn new() -> Self {
-        let dir = TempDir::new("netdisk-lfs-bdpan");
-        let remote = dir.path().join("remote");
-        fs::create_dir_all(remote.join("lfs/tmp")).expect("创建桩网盘目录");
-        let call_log = dir.path().join("calls.log");
-        Self { dir, remote, call_log }
+        Self { bdpan: FakeBdpan::new() }
     }
 
     /// 构造指向桩的客户端；`extra_env` 用于按用例注入故障开关。
@@ -79,21 +33,12 @@ impl Fixture {
         retry: RetryPolicy,
         extra_env: &[(&str, &str)],
     ) -> BdpanClient {
-        let mut config = BdpanClientConfig::new(fixture_bin())
-            .with_timeout(timeout)
-            .with_retry(retry)
-            .with_max_procs(4)
-            .with_env("FAKE_BDPAN_ROOT", self.remote.as_os_str().to_owned())
-            .with_env("FAKE_BDPAN_CALL_LOG", self.call_log.as_os_str().to_owned());
-        for (key, value) in extra_env {
-            config = config.with_env(*key, *value);
-        }
-        BdpanClient::new(config)
+        self.bdpan.client(timeout, retry, extra_env)
     }
 
     /// 默认 store：30s 超时、不重试（重试单独成用例），避免失败用例白等 21 秒。
     fn store(&self, extra_env: &[(&str, &str)]) -> BdpanStore {
-        self.store_with(Duration::from_secs(30), RetryPolicy::none(), extra_env)
+        self.bdpan.store(extra_env)
     }
 
     fn store_with(
@@ -102,50 +47,37 @@ impl Fixture {
         retry: RetryPolicy,
         extra_env: &[(&str, &str)],
     ) -> BdpanStore {
-        BdpanStore::new(
-            self.client(timeout, retry, extra_env),
-            REMOTE_OBJECTS_ROOT,
-            REMOTE_TMP_ROOT,
-        )
+        self.bdpan.store_with(timeout, retry, extra_env)
     }
 
     /// 直接指向桩的原始文件层，用于 `BlobStore` 层用例。
     fn blob(&self) -> BdpanBlobStore {
-        BdpanBlobStore::new(self.client(Duration::from_secs(30), RetryPolicy::none(), &[]))
+        self.bdpan.blob()
+    }
+
+    /// 本地临时工作区路径（写夹具/下载目标用）。
+    fn workspace_path(&self) -> &Path {
+        self.bdpan.workspace_path()
     }
 
     /// 桩网盘里的本地路径（`relative` 相对 `/apps/bdpan/lfs/`）。
     fn remote_path(&self, relative: &str) -> PathBuf {
-        self.remote.join("lfs").join(relative)
+        self.bdpan.remote_path(relative)
     }
 
     /// 对象的最终远端落点，按 oid 两段分片。
     fn object_remote_path(&self, oid: &Oid) -> PathBuf {
-        let (first, second) = oid.shards();
-        self.remote_path(&format!("objects/{first}/{second}/{oid}"))
+        self.bdpan.object_remote_path(oid)
     }
 
     /// 写一个本地夹具文件并返回 `(oid, 路径)`；内容寻址要求 oid 就是内容哈希。
     async fn source(&self, name: &str, contents: &[u8]) -> (Oid, PathBuf) {
-        let path = self.dir.path().join(name);
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent).expect("创建夹具目录");
-        }
-        fs::write(&path, contents).expect("写入夹具");
-        let digest = hash_file(&path).await.expect("计算夹具哈希");
-        (Oid::parse(&digest).expect("合法 oid"), path)
+        crate::common::fixture(self.workspace_path(), name, contents).await
     }
 
     /// 桩记录的某子命令调用参数；没有日志时返回空表。
     fn calls(&self, command: &str) -> Vec<String> {
-        let Ok(text) = fs::read_to_string(&self.call_log) else {
-            return Vec::new();
-        };
-        text.lines()
-            .filter_map(|line| line.split_once('\t'))
-            .filter(|(name, _)| *name == command)
-            .map(|(_, args)| args.to_owned())
-            .collect()
+        self.bdpan.calls(command)
     }
 }
 
@@ -162,7 +94,7 @@ async fn given_content_when_put_exists_fetch_delete_then_roundtrip() {
     assert!(fixture.object_remote_path(&oid).is_file(), "对象应落在分片路径上");
     assert!(!fixture.remote_path(&format!("tmp/{oid}")).exists(), "中转文件应已被 mv 走");
 
-    let dest = fixture.dir.path().join("out/payload.bin");
+    let dest = fixture.workspace_path().join("out/payload.bin");
     store.fetch(&oid, &dest).await.expect("下载对象");
     assert_eq!(tokio::fs::read(&dest).await.expect("读回"), contents);
 
@@ -201,7 +133,7 @@ async fn given_unknown_oid_when_exists_then_none_and_fetch_not_found() {
 
     assert!(store.exists(&oid).await.expect("探测不算错误").is_none());
     let err = store
-        .fetch(&oid, &fixture.dir.path().join("missing.bin"))
+        .fetch(&oid, &fixture.workspace_path().join("missing.bin"))
         .await
         .expect_err("缺失对象应报 NotFound");
     assert!(matches!(err, StoreError::NotFound { .. }), "实际错误：{err}");
@@ -211,7 +143,7 @@ async fn given_unknown_oid_when_exists_then_none_and_fetch_not_found() {
 async fn given_dirty_source_when_put_then_hash_mismatch_without_touching_remote() {
     let fixture = Fixture::new();
     let store = fixture.store(&[]);
-    let dirty = fixture.dir.path().join("dirty.bin");
+    let dirty = fixture.workspace_path().join("dirty.bin");
     fs::write(&dirty, b"dirty").expect("写脏文件");
     let claimed = Oid::parse(&"c".repeat(64)).expect("合法 oid");
 
@@ -231,7 +163,7 @@ async fn given_silent_truncate_when_fetch_then_hash_mismatch_and_dest_removed() 
     fixture.store(&[]).put(&oid, &source).await.expect("写入对象");
 
     let store = fixture.store(&[("FAKE_BDPAN_SILENT_TRUNCATE", "1")]);
-    let dest = fixture.dir.path().join("out/truncate.bin");
+    let dest = fixture.workspace_path().join("out/truncate.bin");
     let err = store.fetch(&oid, &dest).await.expect_err("截断内容应被哈希抓住");
 
     assert!(matches!(err, StoreError::HashMismatch { .. }), "实际错误：{err}");
@@ -322,7 +254,7 @@ async fn given_four_oids_when_concurrent_put_and_fetch_then_no_cross_talk() {
     let mut readers = Vec::new();
     for (oid, contents) in written {
         let store = Arc::clone(&store);
-        let dest = fixture.dir.path().join(format!("out/{oid}.bin"));
+        let dest = fixture.workspace_path().join(format!("out/{oid}.bin"));
         readers.push(tokio::spawn(async move {
             store.fetch(&oid, &dest).await.expect("并发下载");
             (dest, contents)
@@ -479,7 +411,7 @@ async fn given_missing_remote_when_blob_stat_get_delete_then_none_not_found_idem
 
     assert_eq!(blob.stat(&remote).await.expect("探测不算错误"), None);
     let err = blob
-        .get_file(&remote, &fixture.dir.path().join("missing-out.bin"), 10)
+        .get_file(&remote, &fixture.workspace_path().join("missing-out.bin"), 10)
         .await
         .expect_err("缺失远端文件应报 NotFound");
     assert!(matches!(err, BlobError::NotFound { .. }), "实际错误：{err}");
