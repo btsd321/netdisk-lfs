@@ -397,6 +397,7 @@ fn describe_webdav_error(error: &WebdavError) -> String {
         WebdavError::InvalidPath { .. } => "WebDAV 探测路径不合法".to_owned(),
         WebdavError::LocalIo { .. } => "本地文件不可用".to_owned(),
         WebdavError::Unexpected { .. } => "HEAD 响应不符合预期".to_owned(),
+        WebdavError::Incomplete { .. } => "HEAD 响应体提前结束".to_owned(),
     }
 }
 
@@ -580,6 +581,11 @@ mod tests {
                 source: network_error,
             },
             WebdavError::Timeout { operation: "HEAD", path: secret_path, source: timeout_error },
+            WebdavError::Incomplete {
+                operation: "HEAD",
+                path: format!("/{secret}"),
+                detail: format!("传输中断：{secret}"),
+            },
         ];
 
         for error in &errors {
