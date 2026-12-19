@@ -62,6 +62,10 @@ struct VersionProbe {
 /// 清单解析或校验失败的原因。
 ///
 /// 全部是数据损坏/不兼容信号，调用方必须作为错误上报，不能当成「清单不存在」。
+///
+/// 原始输入（oid 字符串）只保留截断后的预览，并用 `{:?}` 渲染转义控制字符，避免把
+/// 清单里的换行/终端控制序列或超大字符串直接带进日志与 HTTP 错误体（对齐
+/// [`OidError`] 的 CWE-117 防护）。
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum ManifestError {
     /// JSON 语法错误、字段缺失/类型不符或含未知字段（version 1）。
@@ -71,22 +75,22 @@ pub(crate) enum ManifestError {
     #[error("不支持的清单版本 {0}")]
     UnsupportedVersion(u32),
     /// 清单里的 oid 无法解析。
-    #[error("清单中的 {field} 不是合法 oid：{value}")]
+    #[error("清单中的 {field} 不是合法 oid：{value:?}")]
     InvalidOid {
         /// 出错字段名，便于定位。
         field: &'static str,
-        /// 原始字符串。
+        /// 出错原始字符串的截断预览（不含控制字符的原始形态，显示时转义）。
         value: String,
         /// 底层解析错误。
         #[source]
         source: OidError,
     },
     /// oid 不是规范的小写十六进制（大小写混用会让路径歧义）。
-    #[error("清单中的 {field} 不是规范的小写 oid：{value}")]
+    #[error("清单中的 {field} 不是规范的小写 oid：{value:?}")]
     NonCanonicalOid {
         /// 出错字段名。
         field: &'static str,
-        /// 原始字符串。
+        /// 出错原始字符串的截断预览（显示时转义）。
         value: String,
     },
     /// 清单声明的 oid 与读取路径对应的 oid 不一致。
@@ -243,15 +247,29 @@ impl Manifest {
 
 /// 解析并要求规范小写形式；清单是落盘契约，大写 oid 视为损坏而不是自动归一化。
 fn parse_canonical_oid(raw: &str, field: &'static str) -> Result<Oid, ManifestError> {
+    let value = preview_value(raw);
     let oid = Oid::parse(raw).map_err(|source| ManifestError::InvalidOid {
         field,
-        value: raw.to_owned(),
+        value: value.clone(),
         source,
     })?;
     if oid.as_str() != raw {
-        return Err(ManifestError::NonCanonicalOid { field, value: raw.to_owned() });
+        return Err(ManifestError::NonCanonicalOid { field, value });
     }
     Ok(oid)
+}
+
+/// 错误消息里保留的原始值最大字符数：oid 正常只有 64 字符，超长输入只留前缀。
+const VALUE_PREVIEW_CHARS: usize = 64;
+
+/// 截断清单里的原始字符串，避免超大值撑爆日志与错误响应。
+fn preview_value(raw: &str) -> String {
+    let mut chars = raw.chars();
+    let mut preview: String = chars.by_ref().take(VALUE_PREVIEW_CHARS).collect();
+    if chars.next().is_some() {
+        preview.push('…');
+    }
+    preview
 }
 
 #[cfg(test)]
@@ -313,11 +331,11 @@ mod tests {
     }
 
     #[test]
-    fn given_oid_mismatch_when_validate_then_rejected() {
+    fn given_oid_mismatch_when_parse_then_rejected() {
         let manifest = Manifest::new(&oid("1"), 10, 4, valid_chunks()).expect("合法清单");
 
-        let err = manifest.to_bytes().expect("序列化");
-        let err = Manifest::from_bytes(&err, &oid("2")).expect_err("oid 不符应被拒绝");
+        let bytes = manifest.to_bytes().expect("序列化");
+        let err = Manifest::from_bytes(&bytes, &oid("2")).expect_err("oid 不符应被拒绝");
 
         assert!(matches!(err, ManifestError::OidMismatch { .. }), "实际错误：{err}");
     }
@@ -348,6 +366,29 @@ mod tests {
         let err = Manifest::from_bytes(&bytes, &object).expect_err("非法分片 oid 应被拒绝");
 
         assert!(matches!(err, ManifestError::InvalidOid { .. }), "实际错误：{err}");
+    }
+
+    #[test]
+    fn given_control_or_huge_oid_when_parse_then_error_escapes_and_truncates() {
+        let object = oid("1");
+        let bad_oid = format!("bad\n\u{1b}[31m{}", "a".repeat(200));
+        let manifest = serde_json::json!({
+            "version": 1,
+            "oid": bad_oid,
+            "size": 10,
+            "chunk_size": 4,
+            "chunks": [],
+        });
+        let bytes = serde_json::to_vec(&manifest).expect("序列化");
+
+        let err = Manifest::from_bytes(&bytes, &object).expect_err("非法 oid 应被拒绝");
+
+        let message = err.to_string();
+        assert!(!message.contains('\n'), "错误消息不得包含未转义换行：{message}");
+        assert!(!message.contains('\u{1b}'), "错误消息不得包含未转义控制字符：{message}");
+        assert!(message.contains("\\n"), "换行应以 Debug 转义形式出现：{message}");
+        assert!(message.contains('…'), "超长原始值应截断：{message}");
+        assert!(message.len() < 300, "错误消息应只保留截断预览：{message}");
     }
 
     #[test]
