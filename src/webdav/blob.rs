@@ -105,11 +105,13 @@ impl BlobStore for WebdavBlobStore {
     }
 }
 
-/// 通用错误映射：本地文件错误保留为 [`BlobError::Io`]，其余统一折成带 source
-/// 链的后端错误。对象级的 `NotFound`/`AlreadyExists` 由具体方法按语义先行处理。
+/// 通用错误映射：本地文件错误保留为 [`BlobError::Io`]，可重试/可续传的暂时性
+/// 传输失败映射为 [`BlobError::Interrupted`]，其余统一折成带 source 链的后端错误。
+/// 对象级的 `NotFound`/`AlreadyExists` 由具体方法按语义先行处理。
 fn map_error(err: WebdavError) -> BlobError {
     match err {
         WebdavError::LocalIo { path, source, .. } => BlobError::Io { path, source },
+        err if err.is_resumable() => interrupted(err),
         other => backend(other),
     }
 }
@@ -117,6 +119,11 @@ fn map_error(err: WebdavError) -> BlobError {
 /// 把 WebDAV 错误包成 [`BlobError::Backend`]；原始错误留在 source 链里供排查。
 fn backend(err: WebdavError) -> BlobError {
     BlobError::Backend { message: err.to_string(), source: Some(Box::new(err)) }
+}
+
+/// 把可续传的 WebDAV 错误包成 [`BlobError::Interrupted`]；原始错误留在 source 链。
+fn interrupted(err: WebdavError) -> BlobError {
+    BlobError::Interrupted { message: err.to_string(), source: Some(Box::new(err)) }
 }
 
 /// `MKCOL` 的「已存在」状态：只信任 405 Method Not Allowed（OpenList v4.2.10
@@ -148,31 +155,56 @@ fn directory_prefixes(path: &str) -> Result<Vec<String>, BlobError> {
 
 /// GET 返回 `Downloaded` 时校验大小：客户端可能在服务端只返回较短 206 或大小
 /// 不符的 200 时仍报告成功；这里要求本地总大小等于期望值，且远端大小已知时也
-/// 必须一致，否则按 [`WebdavError::Unexpected`] 报后端错误。
+/// 必须一致。
+///
+/// 本地已写入的字节数少于期望值时属于可续传的传输中断（保留前缀，返回
+/// [`BlobError::Interrupted`]）；写超了或远端声明的大小与期望不符说明远端对象
+/// 已变化或响应异常，按永久后端错误处理。
 fn downloaded_result(
     path: &str,
     expected_size: u64,
     total_bytes: u64,
     remote_size: Option<u64>,
 ) -> Result<(), BlobError> {
-    if total_bytes == expected_size && remote_size.is_none_or(|size| size == expected_size) {
-        return Ok(());
+    if total_bytes < expected_size && remote_size.is_none_or(|size| size == expected_size) {
+        return Err(interrupted(WebdavError::Incomplete {
+            operation: "GET",
+            path: path.to_owned(),
+            detail: format!(
+                "本地只写入 {total_bytes} 字节，少于期望的 {expected_size} 字节（远端大小 {}）",
+                describe_size(remote_size),
+            ),
+        }));
     }
-    Err(backend(WebdavError::Unexpected {
-        operation: "GET",
-        path: path.to_owned(),
-        detail: format!(
-            "下载结果与期望大小不符：期望 {expected_size}，本地 {total_bytes}，远端 {}",
-            describe_size(remote_size),
-        ),
-    }))
+    if total_bytes > expected_size {
+        return Err(backend(WebdavError::Unexpected {
+            operation: "GET",
+            path: path.to_owned(),
+            detail: format!(
+                "本地写入 {total_bytes} 字节，超过期望的 {expected_size} 字节（远端大小 {}）",
+                describe_size(remote_size),
+            ),
+        }));
+    }
+    if remote_size.is_some_and(|size| size != expected_size) {
+        return Err(backend(WebdavError::Unexpected {
+            operation: "GET",
+            path: path.to_owned(),
+            detail: format!(
+                "下载结果与期望大小不符：期望 {expected_size}，本地 {total_bytes}，远端 {}",
+                describe_size(remote_size),
+            ),
+        }));
+    }
+    Ok(())
 }
 
 /// GET 收到 416 时判定是否已完成：只有「本地文件存在且大小等于期望值，同时服务端
 /// 报告的远端大小也等于期望值」才算完成；其余情况（短了、长了、远端大小缺失或
-/// 不一致）都按后端错误返回，绝不把越界或损坏的本地文件当成功。
+/// 不一致）都按永久后端错误返回，绝不把越界或损坏的本地文件当成功。
 ///
-/// 不删除、不截断本地文件：未来上层续传可以在失败后继续复用已有前缀。
+/// 本函数只判定是否完成，不删除、不截断本地文件；非完成时的 416 返回永久后端错误，
+/// 是否保留本地文件由上层按错误分类决定。
 async fn range_result(
     path: &str,
     dest: &Path,
@@ -369,6 +401,18 @@ mod tests {
         }
     }
 
+    /// 取出 [`BlobError::Backend`] 或 [`BlobError::Interrupted`] 里的原始
+    /// [`WebdavError`]，同时断言 source 链没丢。
+    fn webdav_source(err: &BlobError) -> &WebdavError {
+        match err {
+            BlobError::Backend { source: Some(source), .. }
+            | BlobError::Interrupted { source: Some(source), .. } => {
+                source.downcast_ref::<WebdavError>().expect("source 应为 WebdavError")
+            },
+            other => panic!("应映射为带 source 的 Backend/Interrupted，实际：{other}"),
+        }
+    }
+
     #[tokio::test]
     async fn given_head_200_when_stat_then_returns_content_length() {
         let server = FakeServer::start(|recorded| {
@@ -513,7 +557,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn given_short_206_when_get_file_then_backend_error() {
+    async fn given_short_206_when_get_file_then_interrupted_with_prefix_kept() {
         let server = FakeServer::start(|recorded| {
             if recorded.method == "GET" && header(recorded, "range") == Some("bytes=5-") {
                 range_response("bytes 5-9/11", b" worl")
@@ -529,12 +573,13 @@ mod tests {
 
         let err = store.get_file("/objects/oid", &dest, 11).await.expect_err("短 206 不能当成功");
 
-        assert!(matches!(backend_source(&err), WebdavError::Unexpected { .. }), "实际错误：{err}");
+        assert!(matches!(err, BlobError::Interrupted { .. }), "实际错误：{err}");
+        assert!(matches!(webdav_source(&err), WebdavError::Incomplete { .. }), "实际错误：{err}");
         assert_eq!(std::fs::read(&dest).expect("读取下载结果"), b"hello worl");
     }
 
     #[tokio::test]
-    async fn given_short_200_when_get_file_then_backend_error() {
+    async fn given_short_200_with_smaller_remote_size_when_get_file_then_backend_error() {
         let server = FakeServer::start(|recorded| {
             if recorded.method == "GET" {
                 bytes_response(StatusCode::OK, b"hello")
@@ -549,7 +594,8 @@ mod tests {
 
         let err = store.get_file("/objects/oid", &dest, 11).await.expect_err("短 200 不能当成功");
 
-        assert!(matches!(backend_source(&err), WebdavError::Unexpected { .. }), "实际错误：{err}");
+        assert!(matches!(err, BlobError::Backend { .. }), "实际错误：{err}");
+        assert!(matches!(webdav_source(&err), WebdavError::Unexpected { .. }), "实际错误：{err}");
         assert_eq!(std::fs::read(&dest).expect("读取下载结果"), b"hello");
     }
 
@@ -740,19 +786,20 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn given_move_503_when_move_file_then_backend_error_without_retry() {
+    async fn given_move_503_when_move_file_then_interrupted_without_retry() {
         let server = FakeServer::start(|_| status_response(StatusCode::SERVICE_UNAVAILABLE)).await;
         let store = store_with(&server, RetryPolicy::new(2, Duration::from_millis(1), 1));
 
         let err = store
             .move_file("/tmp/a", "/objects/b", Overwrite::Allow)
             .await
-            .expect_err("503 应报后端错误");
+            .expect_err("503 应报可重试错误");
 
         assert!(
-            matches!(backend_source(&err), WebdavError::RetryableStatus { status: 503, .. }),
+            matches!(webdav_source(&err), WebdavError::RetryableStatus { status: 503, .. }),
             "实际错误：{err}"
         );
+        assert!(matches!(err, BlobError::Interrupted { .. }), "实际错误：{err}");
         assert_eq!(server.requests().len(), 1, "MOVE 即使 503 也不能自动重试");
     }
 
@@ -767,17 +814,18 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn given_delete_500_when_delete_then_backend_with_source() {
+    async fn given_delete_500_when_delete_then_interrupted_with_source() {
         let server =
             FakeServer::start(|_| status_response(StatusCode::INTERNAL_SERVER_ERROR)).await;
         let store = store_for(&server);
 
-        let err = store.delete("/tmp/x").await.expect_err("500 应报后端错误");
+        let err = store.delete("/tmp/x").await.expect_err("500 应报可重试错误");
 
         assert!(
-            matches!(backend_source(&err), WebdavError::RetryableStatus { status: 500, .. }),
+            matches!(webdav_source(&err), WebdavError::RetryableStatus { status: 500, .. }),
             "实际错误：{err}"
         );
+        assert!(matches!(err, BlobError::Interrupted { .. }), "实际错误：{err}");
     }
 
     #[tokio::test]
@@ -857,7 +905,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn given_mkcol_423_after_client_retries_when_mkdir_all_then_backend_error() {
+    async fn given_mkcol_423_after_client_retries_when_mkdir_all_then_interrupted() {
         let server = FakeServer::start(|recorded| {
             if recorded.method == "MKCOL" {
                 status_response(StatusCode::LOCKED)
@@ -871,9 +919,10 @@ mod tests {
         let err = store.mkdir_all("/tmp").await.expect_err("423 是锁定，不能当作目录已存在");
 
         assert!(
-            matches!(backend_source(&err), WebdavError::RetryableStatus { status: 423, .. }),
+            matches!(webdav_source(&err), WebdavError::RetryableStatus { status: 423, .. }),
             "实际错误：{err}"
         );
+        assert!(matches!(err, BlobError::Interrupted { .. }), "实际错误：{err}");
         assert_eq!(server.requests().len(), 3);
     }
 
@@ -944,7 +993,7 @@ mod tests {
     }
 
     #[test]
-    fn given_webdav_status_errors_when_mapped_then_backend_keeps_source() {
+    fn given_webdav_status_errors_when_mapped_then_error_keeps_source() {
         let cases: Vec<WebdavError> = vec![
             WebdavError::Auth { operation: "PUT", path: "/x".to_owned(), status: 401 },
             WebdavError::NotFound { operation: "GET", path: "/x".to_owned() },
@@ -968,7 +1017,7 @@ mod tests {
             let expected = std::mem::discriminant(&case);
             let err = map_error(case);
             assert_eq!(
-                std::mem::discriminant(backend_source(&err)),
+                std::mem::discriminant(webdav_source(&err)),
                 expected,
                 "source 链应保留原始 WebdavError，实际：{err}"
             );

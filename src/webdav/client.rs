@@ -130,6 +130,16 @@ pub enum WebdavError {
         /// 具体哪里不符合预期。
         detail: String,
     },
+    /// 响应体在到达声明长度前提前结束（短 206 等）；已写入的部分仍可续传。
+    #[error("WebDAV {operation} {path} 传输中断：{detail}")]
+    Incomplete {
+        /// HTTP 方法名。
+        operation: &'static str,
+        /// 请求的 WebDAV 路径。
+        path: String,
+        /// 收到的字节数与声明长度的差异。
+        detail: String,
+    },
 }
 
 impl WebdavError {
@@ -147,7 +157,8 @@ impl WebdavError {
             | Self::Network { .. }
             | Self::Timeout { .. }
             | Self::LocalIo { .. }
-            | Self::Unexpected { .. } => None,
+            | Self::Unexpected { .. }
+            | Self::Incomplete { .. } => None,
         }
     }
 
@@ -169,6 +180,20 @@ impl WebdavError {
     /// 这次失败是否值得退避重试：网络、超时与可重试 HTTP 状态。
     pub fn is_retryable(&self) -> bool {
         matches!(self, Self::Network { .. } | Self::Timeout { .. } | Self::RetryableStatus { .. })
+    }
+
+    /// 这次失败是否属于可重试/可续传的暂时性传输中断。
+    ///
+    /// 网络、超时、可重试 HTTP 状态与响应体提前结束（短 206）都可以保留已下载的
+    /// 前缀，下次从本地长度继续；永久 4xx、鉴权失败与响应形状错误不在此列。
+    pub fn is_resumable(&self) -> bool {
+        matches!(
+            self,
+            Self::Network { .. }
+                | Self::Timeout { .. }
+                | Self::RetryableStatus { .. }
+                | Self::Incomplete { .. }
+        )
     }
 }
 
@@ -616,16 +641,36 @@ impl WebdavClient {
                         .map_err(|source| local_io(dest, "写入下载目标", source))?;
                     written = written.saturating_add(chunk.len() as u64);
                 }
-                if let Some(expected_body) = expected_body
-                    && written != expected_body
-                {
-                    return Err(WebdavError::Unexpected {
-                        operation: "GET",
-                        path: path.to_owned(),
-                        detail: format!(
-                            "206 响应体写入 {written} 字节，与 Content-Range 声明的 {expected_body} 字节不符"
-                        ),
-                    });
+                if let Some(expected_body) = expected_body {
+                    if written < expected_body {
+                        if let (Some(expected), Some(remote)) = (expected_size, remote_size)
+                            && expected != remote
+                        {
+                            return Err(WebdavError::Unexpected {
+                                operation: "GET",
+                                path: path.to_owned(),
+                                detail: format!(
+                                    "206 响应体只写入 {written} 字节，且远端大小 {remote} 与期望的 {expected} 字节不符"
+                                ),
+                            });
+                        }
+                        return Err(WebdavError::Incomplete {
+                            operation: "GET",
+                            path: path.to_owned(),
+                            detail: format!(
+                                "206 响应体只写入 {written} 字节，少于 Content-Range 声明的 {expected_body} 字节"
+                            ),
+                        });
+                    }
+                    if written > expected_body {
+                        return Err(WebdavError::Unexpected {
+                            operation: "GET",
+                            path: path.to_owned(),
+                            detail: format!(
+                                "206 响应体写入 {written} 字节，超过 Content-Range 声明的 {expected_body} 字节"
+                            ),
+                        });
+                    }
                 }
                 file.flush().await.map_err(|source| local_io(dest, "刷新下载目标", source))?;
                 Ok(GetOutcome::Downloaded {

@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
 
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt, SeekFrom};
 use tokio::sync::Mutex as AsyncMutex;
 use tracing::{Instrument, Span};
 
@@ -613,55 +613,74 @@ impl<B: BlobStore> CasStore<B> {
         outcome
     }
 
+    /// 按对象布局分发下载：直接对象优先，其次分片清单。
+    ///
+    /// 成功时清理可能残留的分片 sidecar；失败时统一处理本地文件：可续传失败保留
+    /// `dest`（直接对象前缀或已校验分片）与分片 sidecar 供下次继续，其它失败删除
+    /// `dest` 与 sidecar，避免半截对象被误当成完整对象。
     async fn fetch_inner(&self, oid: &Oid, dest: &Path) -> Result<(), StoreError> {
-        // 直接对象优先，理由同 exists_inner：直接对象布局是常态，避免无谓的清单读取。
-        let remote = self.remote_object(oid);
-        if let Some(size) = self.blob.stat(&remote).await.map_err(map_blob_error)? {
-            Span::current().record("bytes", size);
-            return self.fetch_direct(oid, size, dest).await;
-        }
-        if let Some(manifest) = self.load_manifest(oid).await? {
-            // 在 fetch 的 span 上补逻辑对象总大小，便于核对「下载了多少字节」。
-            Span::current().record("bytes", manifest.size);
-            return self.fetch_chunked(oid, &manifest, dest).await;
-        }
-        Err(StoreError::NotFound { oid: oid.clone() })
-    }
-
-    /// 直接对象下载：原逻辑不变（后端下载后整对象 sha256 复核）。
-    async fn fetch_direct(&self, oid: &Oid, size: u64, dest: &Path) -> Result<(), StoreError> {
-        ensure_parent_dir(dest).await?;
-        let remote = self.remote_object(oid);
+        let sidecar = chunk_sidecar_path(dest);
         let outcome = async {
-            match self.blob.get_file(&remote, dest, size).await {
-                Ok(()) => {},
-                // 探测与下载之间对象被删：按对象不存在返回，而不是伪装成后端故障。
-                Err(BlobError::NotFound { .. }) => {
-                    return Err(StoreError::NotFound { oid: oid.clone() });
-                },
-                Err(err) => return Err(map_blob_error(err)),
+            // 直接对象优先，理由同 exists_inner：直接对象布局是常态，避免无谓的清单读取。
+            let remote = self.remote_object(oid);
+            if let Some(size) = self.blob.stat(&remote).await.map_err(map_blob_error)? {
+                Span::current().record("bytes", size);
+                return self.fetch_direct(oid, size, dest).await;
             }
-            // 后端已知缺陷：进度 100% 后可能报错却仍提示成功。判定标准是哈希，
-            // 不是退出码，也不是后端的 JSON——这里是坏对象进入缓存的唯一防线。
-            let digest = hash_file(dest).await.map_err(|err| StoreError::io(dest, err))?;
-            if digest != oid.as_str() {
-                return Err(StoreError::hash_mismatch(oid, &digest));
+            if let Some(manifest) = self.load_manifest(oid).await? {
+                // 在 fetch 的 span 上补逻辑对象总大小，便于核对「下载了多少字节」。
+                Span::current().record("bytes", manifest.size);
+                return self.fetch_chunked(oid, &manifest, dest).await;
             }
-            Ok(())
+            Err(StoreError::NotFound { oid: oid.clone() })
         }
         .await;
 
-        if outcome.is_err() {
-            // 与 FakeStore 一致：dest 要么没被写、要么是校验通过的完整对象。
-            remove_file_quietly(dest).await;
+        match &outcome {
+            Ok(()) => {
+                // 直接对象成功时也可能残留上一次分片下载留下的 sidecar，一并清理。
+                remove_file_quietly(&sidecar).await;
+            },
+            Err(err) if !err.is_resumable() => {
+                // 不可续传的失败不能留下可能被误认为完整对象的本地文件；可续传失败则
+                // 保留 dest（直接对象前缀或已校验分片）和分片 sidecar，下次从这里继续。
+                remove_file_quietly(dest).await;
+                remove_file_quietly(&sidecar).await;
+            },
+            Err(_) => {},
         }
         outcome
     }
 
-    /// 分片对象下载：逐片下载到本地临时文件、校验分片 sha256、按顺序拼接到 dest，
-    /// 最后校验总大小与整对象 sha256。
+    /// 直接对象下载：后端按 dest 已有长度做 Range 续传，成功后整对象 sha256 复核。
     ///
-    /// 清单存在时缺失/损坏分片是对象损坏，返回错误而不是 NotFound。
+    /// 失败清理统一在 [`Self::fetch_inner`]：可续传的 [`StoreError::Interrupted`]
+    /// 保留 dest，其余错误删除。
+    async fn fetch_direct(&self, oid: &Oid, size: u64, dest: &Path) -> Result<(), StoreError> {
+        ensure_parent_dir(dest).await?;
+        let remote = self.remote_object(oid);
+        match self.blob.get_file(&remote, dest, size).await {
+            Ok(()) => {},
+            // 探测与下载之间对象被删：按对象不存在返回，而不是伪装成后端故障。
+            Err(BlobError::NotFound { .. }) => {
+                return Err(StoreError::NotFound { oid: oid.clone() });
+            },
+            Err(err) => return Err(map_blob_error(err)),
+        }
+        // 后端已知缺陷：进度 100% 后可能报错却仍提示成功。判定标准是哈希，
+        // 不是退出码，也不是后端的 JSON——这里是坏对象进入缓存的唯一防线。
+        let digest = hash_file(dest).await.map_err(|err| StoreError::io(dest, err))?;
+        if digest != oid.as_str() {
+            return Err(StoreError::hash_mismatch(oid, &digest));
+        }
+        Ok(())
+    }
+
+    /// 分片对象下载入口：确保父目录并安装 sidecar 生命周期守卫，再把实际下载交给
+    /// [`Self::fetch_chunked_inner`]。
+    ///
+    /// 守卫在 future 被取消或不可续传失败时删除当前 sidecar；可续传失败时解除守卫
+    /// 保留 sidecar，与上层保留 `dest` 的语义一致。
     async fn fetch_chunked(
         &self,
         oid: &Oid,
@@ -669,84 +688,200 @@ impl<B: BlobStore> CasStore<B> {
         dest: &Path,
     ) -> Result<(), StoreError> {
         ensure_parent_dir(dest).await?;
-        let outcome = async {
-            let mut dest_file =
-                tokio::fs::File::create(dest).await.map_err(|err| StoreError::io(dest, err))?;
-            let mut buffer = vec![0_u8; HASH_BUFFER_BYTES];
-            let mut whole_hasher = Sha256Writer::new();
-            for chunk in &manifest.chunks {
-                let temp = LocalTempFile::create("chunk-download").await?;
-                let remote = self.remote_chunk(&chunk.oid);
-                match self.blob.get_file(&remote, temp.path(), chunk.size).await {
-                    Ok(()) => {},
-                    Err(BlobError::NotFound { .. }) => {
-                        return Err(corrupt_object(
-                            oid,
-                            format!("清单引用的分片 {} 不存在", chunk.oid),
-                        ));
-                    },
-                    Err(err) => return Err(map_blob_error(err)),
-                }
-                let actual_size = tokio::fs::metadata(temp.path())
-                    .await
-                    .map_err(|err| StoreError::io(temp.path(), err))?
-                    .len();
-                if actual_size != chunk.size {
-                    return Err(corrupt_object(
-                        oid,
-                        format!(
-                            "分片 {} 大小不符：期望 {}，实际 {actual_size}",
-                            chunk.oid, chunk.size
-                        ),
-                    ));
-                }
-                let mut chunk_file = tokio::fs::File::open(temp.path())
-                    .await
-                    .map_err(|err| StoreError::io(temp.path(), err))?;
-                let mut chunk_hasher = Sha256Writer::new();
-                loop {
-                    let read = chunk_file
-                        .read(&mut buffer)
-                        .await
-                        .map_err(|err| StoreError::io(temp.path(), err))?;
-                    if read == 0 {
-                        break;
-                    }
-                    chunk_hasher.update(&buffer[..read]);
-                    whole_hasher.update(&buffer[..read]);
-                    dest_file
-                        .write_all(&buffer[..read])
-                        .await
-                        .map_err(|err| StoreError::io(dest, err))?;
-                }
-                drop(chunk_file);
-                // 在复制循环里边写边算分片哈希，避免对 2 GiB 级分片再整读一遍。
-                let chunk_digest = chunk_hasher.finish();
-                if chunk_digest != chunk.oid.as_str() {
-                    return Err(StoreError::hash_mismatch(&chunk.oid, &chunk_digest));
-                }
-            }
-            dest_file.flush().await.map_err(|err| StoreError::io(dest, err))?;
-            drop(dest_file);
-            let actual_size =
-                tokio::fs::metadata(dest).await.map_err(|err| StoreError::io(dest, err))?.len();
-            if actual_size != manifest.size {
-                return Err(corrupt_object(
-                    oid,
-                    format!("拼接后大小 {actual_size} 与清单 {} 不符", manifest.size),
-                ));
-            }
-            let whole_digest = whole_hasher.finish();
-            if whole_digest != oid.as_str() {
-                return Err(StoreError::hash_mismatch(oid, &whole_digest));
-            }
-            Ok(())
-        }
-        .await;
-        if outcome.is_err() {
-            remove_file_quietly(dest).await;
+        let sidecar = chunk_sidecar_path(dest);
+        let mut guard = SidecarGuard::new(sidecar.clone());
+        let outcome = self.fetch_chunked_inner(oid, manifest, dest, &sidecar).await;
+        if let Err(err) = &outcome
+            && err.is_resumable()
+        {
+            guard.keep();
         }
         outcome
+    }
+
+    /// 分片对象下载：dest 追加完整分片，当前分片先写入确定性 sidecar 再单遍校验
+    /// 并追加；最后校验总大小与整对象 sha256。
+    ///
+    /// sidecar 位于 dest 同目录、文件名 `dest + ".chunks.part"`（后缀仍是 `.part`，
+    /// 启动清理的 `Cache::sweep` 会回收超龄残留）。已有 dest 前缀先按分片边界截断并
+    /// 逐片校验，只有校验通过的前缀才保留；当前分片在 sidecar 中续传，追加时边写边
+    /// 算分片哈希，不符则截断回分片起点重下。可续传失败由上位保留 dest 与 sidecar；
+    /// 其它失败由 `fetch_inner` 清理两者。
+    async fn fetch_chunked_inner(
+        &self,
+        oid: &Oid,
+        manifest: &Manifest,
+        dest: &Path,
+        sidecar: &Path,
+    ) -> Result<(), StoreError> {
+        let mut dest_file = tokio::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(dest)
+            .await
+            .map_err(|err| StoreError::io(dest, err))?;
+        let dest_len = dest_file.metadata().await.map_err(|err| StoreError::io(dest, err))?.len();
+        if dest_len > manifest.size {
+            return Err(corrupt_object(
+                oid,
+                format!("本地目标已有 {dest_len} 字节，超过对象大小 {}", manifest.size),
+            ));
+        }
+
+        // dest 只应停在分片边界；尾部不完整的字节没有通过分片校验，丢弃后按当前
+        // 分片重新下载（一般来自追加中途被取消或异常中断）。
+        let (mut complete_count, mut prefix_len) = completed_prefix(manifest, dest_len);
+        if dest_len > prefix_len {
+            dest_file.set_len(prefix_len).await.map_err(|err| StoreError::io(dest, err))?;
+        }
+
+        let mut whole_hasher = Some(Sha256Writer::new());
+        let mut buffer = vec![0_u8; HASH_BUFFER_BYTES];
+        let mut offset = 0_u64;
+        for (index, chunk) in manifest.chunks[..complete_count].iter().enumerate() {
+            dest_file
+                .seek(SeekFrom::Start(offset))
+                .await
+                .map_err(|err| StoreError::io(dest, err))?;
+            let mut chunk_hasher = Sha256Writer::new();
+            let mut remaining = chunk.size;
+            while remaining > 0 {
+                let want =
+                    if remaining < buffer.len() as u64 { remaining as usize } else { buffer.len() };
+                let read = dest_file
+                    .read(&mut buffer[..want])
+                    .await
+                    .map_err(|err| StoreError::io(dest, err))?;
+                if read == 0 {
+                    return Err(corrupt_object(
+                        oid,
+                        format!("本地目标在分片 {} 处提前结束（还差 {remaining} 字节）", chunk.oid),
+                    ));
+                }
+                chunk_hasher.update(&buffer[..read]);
+                if let Some(hasher) = whole_hasher.as_mut() {
+                    hasher.update(&buffer[..read]);
+                }
+                remaining -= read as u64;
+            }
+            let digest = chunk_hasher.finish();
+            if digest != chunk.oid.as_str() {
+                // 已落盘的分片与清单不符：截断回该分片起点重下一次，而不是把坏
+                // 字节继续拼进去；重下仍不符会在后面返回 HashMismatch。
+                dest_file.set_len(offset).await.map_err(|err| StoreError::io(dest, err))?;
+                remove_file_quietly(sidecar).await;
+                complete_count = index;
+                prefix_len = offset;
+                whole_hasher = None;
+                break;
+            }
+            offset += chunk.size;
+        }
+
+        let mut expected_len = prefix_len;
+        if complete_count < manifest.chunks.len() {
+            for chunk in &manifest.chunks[complete_count..] {
+                // 先检查并（必要时）重置当前分片的 sidecar：过长或不可读的旧文件
+                // 不能交给 get_file 当 Range 起点，否则会把 416 越界当永久错误。
+                let (mut active_sidecar, mut temp_guard, mut sidecar_len) =
+                    prepare_sidecar(sidecar, chunk.size).await;
+                let mut retries = 0_u8;
+                loop {
+                    if sidecar_len != Some(chunk.size) {
+                        self.fetch_chunk_sidecar(oid, chunk, &active_sidecar).await?;
+                    }
+                    dest_file
+                        .seek(SeekFrom::Start(expected_len))
+                        .await
+                        .map_err(|err| StoreError::io(dest, err))?;
+                    let chunk_digest = append_sidecar_with_hash(
+                        dest,
+                        &mut dest_file,
+                        &active_sidecar,
+                        &mut whole_hasher,
+                        &mut buffer,
+                    )
+                    .await?;
+                    if chunk_digest == chunk.oid.as_str() {
+                        dest_file.flush().await.map_err(|err| StoreError::io(dest, err))?;
+                        expected_len = expected_len.saturating_add(chunk.size);
+                        break;
+                    }
+                    // 分片校验不符：截断回本分片起点并丢弃 sidecar；重下一次仍不符
+                    // 才返回 HashMismatch。
+                    dest_file
+                        .set_len(expected_len)
+                        .await
+                        .map_err(|err| StoreError::io(dest, err))?;
+                    whole_hasher = None;
+                    if retries >= 1 {
+                        return Err(StoreError::hash_mismatch(&chunk.oid, &chunk_digest));
+                    }
+                    retries += 1;
+                    if reset_sidecar(&active_sidecar).await.is_err() {
+                        active_sidecar = fresh_sidecar_path(&active_sidecar);
+                        temp_guard = Some(SidecarGuard::new(active_sidecar.clone()));
+                    }
+                    sidecar_len = None;
+                }
+                // sidecar 清理失败只告警：分片已校验并追加进 dest，清理失败不能导致
+                // 上层删除整个有效前缀；下一分片使用前会再次校验/重置。
+                remove_file_quietly(&active_sidecar).await;
+                drop(temp_guard);
+            }
+        }
+
+        dest_file.flush().await.map_err(|err| StoreError::io(dest, err))?;
+        let actual_size =
+            dest_file.metadata().await.map_err(|err| StoreError::io(dest, err))?.len();
+        drop(dest_file);
+        if actual_size != manifest.size {
+            return Err(corrupt_object(
+                oid,
+                format!("拼接后大小 {actual_size} 与清单 {} 不符", manifest.size),
+            ));
+        }
+        let whole_digest = match whole_hasher {
+            Some(hasher) => hasher.finish(),
+            None => hash_file(dest).await.map_err(|err| StoreError::io(dest, err))?,
+        };
+        if whole_digest != oid.as_str() {
+            return Err(StoreError::hash_mismatch(oid, &whole_digest));
+        }
+        // 全部分片已校验并拼好；清掉可能残留的 sidecar。
+        remove_file_quietly(sidecar).await;
+        Ok(())
+    }
+
+    /// 把当前分片下载到 sidecar（不计算哈希，哈希由追加循环同步完成）。
+    ///
+    /// `get_file` 的 `dest` 已有长度会驱动后端 Range 续传；缺失分片按对象损坏
+    /// 处理，可续传传输错误原样上抛。
+    async fn fetch_chunk_sidecar(
+        &self,
+        oid: &Oid,
+        chunk: &ManifestChunk,
+        sidecar: &Path,
+    ) -> Result<(), StoreError> {
+        let remote = self.remote_chunk(&chunk.oid);
+        match self.blob.get_file(&remote, sidecar, chunk.size).await {
+            Ok(()) => {},
+            Err(BlobError::NotFound { .. }) => {
+                return Err(corrupt_object(oid, format!("清单引用的分片 {} 不存在", chunk.oid)));
+            },
+            Err(err) => return Err(map_blob_error(err)),
+        }
+        let actual_size =
+            tokio::fs::metadata(sidecar).await.map_err(|err| StoreError::io(sidecar, err))?.len();
+        if actual_size != chunk.size {
+            return Err(corrupt_object(
+                oid,
+                format!("分片 {} 大小不符：期望 {}，实际 {actual_size}", chunk.oid, chunk.size),
+            ));
+        }
+        Ok(())
     }
 
     async fn delete_inner(&self, oid: &Oid) -> Result<(), StoreError> {
@@ -854,6 +989,7 @@ fn operation_span(operation: &'static str) -> Span {
 fn map_blob_error(err: BlobError) -> StoreError {
     match err {
         BlobError::Backend { message, source } => StoreError::Backend { message, source },
+        BlobError::Interrupted { message, source } => StoreError::Interrupted { message, source },
         BlobError::Io { path, source } => StoreError::Io { path, source },
         BlobError::Unimplemented { operation } => StoreError::Unimplemented { operation },
         err @ (BlobError::NotFound { .. } | BlobError::AlreadyExists { .. }) => {
@@ -863,12 +999,174 @@ fn map_blob_error(err: BlobError) -> StoreError {
     }
 }
 
+/// 分片下载 sidecar 的确定性路径：与 `dest` 同目录，文件名追加 `.chunks.part`。
+///
+/// 后缀仍是 `.part`，缓存目录启动清理（`Cache::sweep` 递归删除超龄 `*.part`）会
+/// 覆盖它；下一次对同一 `dest` 的 `fetch` 能发现并继续当前分片的进度。
+fn chunk_sidecar_path(dest: &Path) -> PathBuf {
+    let mut path = dest.as_os_str().to_os_string();
+    path.push(".chunks.part");
+    PathBuf::from(path)
+}
+
+/// 计算 `dest` 中已经完整落盘的分片数与前缀长度。
+///
+/// 只按分片边界计数；末尾不完整的字节不算任何分片，调用方会截断丢弃。
+fn completed_prefix(manifest: &Manifest, dest_len: u64) -> (usize, u64) {
+    let mut count = 0_usize;
+    let mut len = 0_u64;
+    for chunk in &manifest.chunks {
+        let next = len.saturating_add(chunk.size);
+        if next > dest_len {
+            break;
+        }
+        len = next;
+        count += 1;
+    }
+    (count, len)
+}
+
+/// 检查当前分片 sidecar 是否可复用，返回可用路径、一次性路径守卫与已有长度。
+///
+/// 不存在或未超过分片长度的 sidecar 直接复用做 Range 续传（长度等于分片时由追加
+/// 循环校验后决定是否使用）；超长或元数据异常的文件先尝试重置为空，重置失败或路径
+/// 不可读时改用响应私有的一次性 sidecar，避免把越界 offset 交给 `get_file`。
+async fn prepare_sidecar(
+    base: &Path,
+    chunk_size: u64,
+) -> (PathBuf, Option<SidecarGuard>, Option<u64>) {
+    match tokio::fs::metadata(base).await {
+        Ok(meta) if meta.is_file() && meta.len() <= chunk_size => {
+            let len = if meta.len() == 0 { None } else { Some(meta.len()) };
+            (base.to_path_buf(), None, len)
+        },
+        Ok(_) => {
+            if reset_sidecar(base).await.is_ok() {
+                (base.to_path_buf(), None, None)
+            } else {
+                let fresh = fresh_sidecar_path(base);
+                tracing::warn!(
+                    path = %base.display(),
+                    fresh = %fresh.display(),
+                    "分片 sidecar 超长或不可用且无法重置，改用一次性 sidecar"
+                );
+                (fresh.clone(), Some(SidecarGuard::new(fresh)), None)
+            }
+        },
+        Err(err) if err.kind() == ErrorKind::NotFound => (base.to_path_buf(), None, None),
+        Err(err) => {
+            let fresh = fresh_sidecar_path(base);
+            tracing::warn!(
+                path = %base.display(),
+                fresh = %fresh.display(),
+                error = %err,
+                "读取分片 sidecar 元数据失败，改用一次性 sidecar"
+            );
+            (fresh.clone(), Some(SidecarGuard::new(fresh)), None)
+        },
+    }
+}
+
+/// 生成与 `base` 同目录、后缀仍为 `.part` 的一次性 sidecar 路径。
+fn fresh_sidecar_path(base: &Path) -> PathBuf {
+    let seq = TEMP_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let mut random = [0_u8; 8];
+    let suffix = match getrandom::fill(&mut random) {
+        Ok(()) => format!("{}-{seq}-{}", std::process::id(), hex::encode(random)),
+        Err(_) => format!("{}-{seq}", std::process::id()),
+    };
+    base.with_extension(format!("{suffix}.part"))
+}
+
+/// 把 sidecar 重置为空文件：优先删除，删不掉（如被占用）时退化为截断。
+async fn reset_sidecar(path: &Path) -> std::io::Result<()> {
+    match tokio::fs::remove_file(path).await {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == ErrorKind::NotFound => Ok(()),
+        Err(remove_err) => {
+            match tokio::fs::OpenOptions::new().write(true).truncate(true).open(path).await {
+                Ok(_) => Ok(()),
+                Err(_) => Err(remove_err),
+            }
+        },
+    }
+}
+
+/// 把 sidecar 追加到 `dest`，同时计算分片 sha256 并累计整对象哈希。
+///
+/// 分片内容在写入过程中同步校验；调用方发现哈希不符时必须把 `dest` 截断回分片
+/// 起点，不能留下未校验的字节。
+async fn append_sidecar_with_hash(
+    dest: &Path,
+    dest_file: &mut tokio::fs::File,
+    sidecar: &Path,
+    whole_hasher: &mut Option<Sha256Writer>,
+    buffer: &mut [u8],
+) -> Result<String, StoreError> {
+    let mut sidecar_file =
+        tokio::fs::File::open(sidecar).await.map_err(|err| StoreError::io(sidecar, err))?;
+    let mut chunk_hasher = Sha256Writer::new();
+    loop {
+        let read = sidecar_file.read(buffer).await.map_err(|err| StoreError::io(sidecar, err))?;
+        if read == 0 {
+            break;
+        }
+        chunk_hasher.update(&buffer[..read]);
+        if let Some(hasher) = whole_hasher.as_mut() {
+            hasher.update(&buffer[..read]);
+        }
+        dest_file.write_all(&buffer[..read]).await.map_err(|err| StoreError::io(dest, err))?;
+    }
+    Ok(chunk_hasher.finish())
+}
+
 /// 删掉校验失败的本地下载结果；失败只告警，别盖住真正的哈希错误。
 async fn remove_file_quietly(path: &Path) {
     match tokio::fs::remove_file(path).await {
         Ok(()) => {},
         Err(err) if err.kind() == ErrorKind::NotFound => {},
         Err(err) => tracing::warn!(path = %path.display(), error = %err, "清理本地下载结果失败"),
+    }
+}
+
+/// 分片下载 sidecar 的清理守卫：离开作用域时删除，可续传失败时通过 [`Self::keep`]
+/// 解除删除以保留当前分片进度。
+///
+/// 与 [`LocalTempFile`] 一样用同步 unlink：Drop 不能 await，且一次 unlink 与内存
+/// 分配同量级；删不掉的残留会由启动 `Cache::sweep` 按超龄 `.part` 回收。
+struct SidecarGuard {
+    /// sidecar 路径。
+    path: PathBuf,
+    /// 是否仍由 Drop 负责删除。
+    armed: bool,
+}
+
+impl SidecarGuard {
+    /// 绑定一个需要在离开作用域时删除的 sidecar 路径。
+    fn new(path: PathBuf) -> Self {
+        Self { path, armed: true }
+    }
+
+    /// 可续传失败：保留 sidecar，解除 Drop 删除。
+    fn keep(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for SidecarGuard {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        match std::fs::remove_file(&self.path) {
+            Ok(()) => {},
+            Err(err) if err.kind() == ErrorKind::NotFound => {},
+            Err(err) => tracing::warn!(
+                path = %self.path.display(),
+                error = %err,
+                "清理分片 sidecar 失败，留给启动扫描"
+            ),
+        }
     }
 }
 

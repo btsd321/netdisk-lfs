@@ -210,8 +210,28 @@ impl From<StoreError> for ApiError {
             StoreError::NotFound { .. } => Self::NotFound(message),
             StoreError::HashMismatch { .. } => Self::Unprocessable(message),
             StoreError::Backend { .. } => Self::BadGateway(message),
+            // 暂时性传输中断可重试；用 503 让客户端知道稍后重试可能成功，而不是
+            // 把它误认为对象本身有问题（422）或服务端内部错误（500）。
+            StoreError::Interrupted { .. } => Self::Unavailable(message),
             StoreError::Io { .. } => Self::Internal(message),
             StoreError::Unimplemented { .. } => Self::Unavailable(message),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ApiError;
+    use crate::store::StoreError;
+    use axum::http::StatusCode;
+
+    #[test]
+    fn given_interrupted_or_backend_when_mapped_then_503_and_502() {
+        let interrupted =
+            StoreError::Interrupted { message: "连接中断".to_owned(), source: None };
+        let backend = StoreError::Backend { message: "bdpan 失败".to_owned(), source: None };
+
+        assert_eq!(ApiError::from(interrupted).status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(ApiError::from(backend).status(), StatusCode::BAD_GATEWAY);
     }
 }
