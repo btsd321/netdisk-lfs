@@ -1,28 +1,34 @@
-//! 存储层契约：oid、流式哈希、`ObjectStore` 抽象与测试用实现。
+//! 存储层契约：oid、流式哈希、`ObjectStore`/`BlobStore` 抽象、内容寻址实现与测试用实现。
 //!
-//! 协议层只依赖 [`ObjectStore`]，不关心对象落在百度网盘还是本地假目录；后端由配置在
-//! 启动时选择（B3 起为 `bdpan` 驱动，测试用 [`FakeStore`]）。
+//! 协议层只依赖 [`ObjectStore`]，不关心对象落在哪个后端；[`BlobStore`] 是原始文件层，
+//! [`CasStore`] 在其上实现内容寻址状态机，[`FakeStore`] 是测试替身。
 
 use std::future::Future;
 use std::path::Path;
 use std::pin::Pin;
 
+mod blob;
+mod cas;
 mod error;
 mod fake;
 mod hash;
 mod oid;
+mod timer;
 
+pub use blob::{BlobError, BlobFuture, BlobStore, Overwrite};
+pub use cas::CasStore;
 pub use error::StoreError;
 pub use fake::FakeStore;
 pub use hash::{HASH_BUFFER_BYTES, Sha256Writer, hash_file};
 pub use oid::{Oid, OidError};
+pub(crate) use timer::DurationTimer;
 
 /// 对象在存储后端中的目录名。
 pub const OBJECTS_DIR: &str = "objects";
 
 /// 由 oid 推导对象相对路径：`objects/<aa>/<bb>/<oid>`。
 ///
-/// 这是本仓库唯一的分片路径实现——`BdpanStore`（远端）与 [`FakeStore`]（本地目录）
+/// 这是本仓库唯一的分片路径实现——[`CasStore`]（远端）与 [`FakeStore`]（本地目录）
 /// 都必须调用它，避免两处各写一份后布局漂移。返回值一律用 `/` 分隔，可以直接拼在
 /// 后端的对象根（如 `/apps/bdpan/lfs`）后面。
 pub fn object_path(oid: &Oid) -> String {
