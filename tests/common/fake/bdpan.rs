@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use netdisk_lfs::bdpan::BdpanBlobStore;
-use netdisk_lfs::{BdpanClient, BdpanClientConfig, BdpanStore, Oid, RetryPolicy};
+use netdisk_lfs::{BdpanClient, BdpanClientConfig, BdpanStore, Oid, RetryPolicy, object_path};
 
 use crate::common::TempDir;
 
@@ -73,10 +73,9 @@ impl FakeBdpan {
         self.remote_root.join("lfs").join(relative)
     }
 
-    /// 对象的最终远端落点（按 oid 两段分片）。
+    /// 对象的最终远端落点；布局复用 `netdisk_lfs::object_path`。
     pub fn object_remote_path(&self, oid: &Oid) -> PathBuf {
-        let (first, second) = oid.shards();
-        self.remote_path(&format!("objects/{first}/{second}/{oid}"))
+        self.remote_path(&object_path(oid))
     }
 
     /// 给 `bdpan` 客户配置补上桩所需的基础环境变量与用例额外的故障开关。
@@ -171,6 +170,7 @@ impl FakeBdpan {
 }
 
 impl Default for FakeBdpan {
+    /// 用默认前缀创建桩环境。
     fn default() -> Self {
         Self::new()
     }

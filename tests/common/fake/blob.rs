@@ -6,6 +6,10 @@
 //!
 //! 默认不配置配额（`quota()` 返回 `Unimplemented`）；需要配额契约用例时用
 //! [`with_quota_total`](FakeBlobStore::with_quota_total) 打开。
+//!
+//! 与真实后端一致，`put_file` 与 `move_file` 要求目标父目录已存在（部署预建，或
+//! 通过 `mkdir_all` / [`seed_dir`](FakeBlobStore::seed_dir) 创建），否则返回带说明的
+//! 后端错误；`stat` / `get_file` / `delete` 不要求父目录存在。
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -37,6 +41,7 @@ pub enum BlobOp {
 }
 
 impl BlobOp {
+    /// 判断这条故障规则是否匹配实际执行的操作；`Any` 匹配所有操作。
     fn matches(self, operation: Self) -> bool {
         self == Self::Any || self == operation
     }
@@ -82,15 +87,17 @@ struct Inner {
 }
 
 /// 内存原始文件存储替身；`Clone` 共享同一份状态。
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct FakeBlobStore {
     inner: Arc<Inner>,
 }
 
 impl FakeBlobStore {
-    /// 创建空的、无配额能力的替身。
+    /// 创建空的、无配额能力的替身；根目录 `/` 预置为已存在。
     pub fn new() -> Self {
-        Self::default()
+        let store = Self { inner: Arc::new(Inner::default()) };
+        store.seed_dir("/");
+        store
     }
 
     /// 打开配额能力并设置总容量（字节）；`used` 按当前所有文件大小实时求和。
@@ -119,9 +126,21 @@ impl FakeBlobStore {
         self.inner.directories.lock().expect("锁目录表").iter().cloned().collect()
     }
 
-    /// 直接摆放一个远端文件（不记录调用、不触发故障），用于模拟「后端已有文件」。
+    /// 直接摆放一个远端文件（不记录调用、不触发故障），并按需创建父目录，用于模拟
+    /// 「后端已有文件」。
     pub fn seed_file(&self, path: &str, contents: impl Into<Vec<u8>>) {
+        let mut directories = self.inner.directories.lock().expect("锁目录表");
+        if let Some(parent) = parent_path(path) {
+            ensure_dir_tree(&mut directories, parent);
+        }
+        drop(directories);
         self.inner.files.lock().expect("锁内存文件表").insert(path.to_owned(), contents.into());
+    }
+
+    /// 直接创建目录及其所有祖先（不记录调用、不触发故障），用于模拟部署预建的根目录。
+    pub fn seed_dir(&self, path: &str) {
+        let mut directories = self.inner.directories.lock().expect("锁目录表");
+        ensure_dir_tree(&mut directories, path);
     }
 
     /// 直接删除一个远端文件（不记录调用、不触发故障）。
@@ -155,6 +174,7 @@ impl FakeBlobStore {
         self.push_rule(operation, 0, usize::MAX, fault);
     }
 
+    /// 追加一条故障规则：跳过 `skip` 次匹配调用后，连续 `remaining` 次命中 `fault`。
     fn push_rule(&self, operation: BlobOp, skip: usize, remaining: usize, fault: BlobFault) {
         self.inner.faults.lock().expect("锁故障注入").push(FaultRule {
             operation,
@@ -164,10 +184,12 @@ impl FakeBlobStore {
         });
     }
 
+    /// 追加一条调用日志。
     fn record(&self, call: impl Into<String>) {
         self.inner.calls.lock().expect("锁调用记录").push(call.into());
     }
 
+    /// 取出下一条匹配 `operation` 的故障并推进其计数；没有可用规则时返回 `None`。
     fn take_fault(&self, operation: BlobOp) -> Option<BlobFault> {
         let mut rules = self.inner.faults.lock().expect("锁故障注入");
         let mut index = 0;
@@ -221,6 +243,13 @@ impl FakeBlobStore {
     }
 }
 
+impl Default for FakeBlobStore {
+    /// 等价于 [`FakeBlobStore::new`]。
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl BlobStore for FakeBlobStore {
     fn stat<'a>(&'a self, path: &'a str) -> BlobFuture<'a, Option<u64>> {
         Box::pin(async move {
@@ -242,6 +271,21 @@ impl BlobStore for FakeBlobStore {
         Box::pin(async move {
             self.record(format!("put_file {path}"));
             let behavior = self.preflight(BlobOp::PutFile, path).await?;
+            let Some(parent) = parent_path(path) else {
+                return Err(BlobError::Backend {
+                    message: format!("FakeBlobStore 目标路径缺少父目录：{path}"),
+                    source: None,
+                });
+            };
+            {
+                let directories = self.inner.directories.lock().expect("锁目录表");
+                if !directories.contains(parent) {
+                    return Err(BlobError::Backend {
+                        message: format!("FakeBlobStore 目标目录不存在：{parent}"),
+                        source: None,
+                    });
+                }
+            }
             let mut contents = tokio::fs::read(local_file)
                 .await
                 .map_err(|source| BlobError::Io { path: local_file.to_path_buf(), source })?;
@@ -323,13 +367,30 @@ impl BlobStore for FakeBlobStore {
                     return Err(unsupported_fault(&other, BlobOp::MoveFile, src));
                 },
             }
+            let directories = self.inner.directories.lock().expect("锁目录表");
             let mut files = self.inner.files.lock().expect("锁内存文件表");
             let contents = files
                 .get(src)
                 .cloned()
                 .ok_or_else(|| BlobError::NotFound { path: src.to_owned() })?;
             if src == dst {
-                return Ok(());
+                return if overwrite == Overwrite::Forbid {
+                    Err(BlobError::AlreadyExists { path: dst.to_owned() })
+                } else {
+                    Ok(())
+                };
+            }
+            let Some(parent) = parent_path(dst) else {
+                return Err(BlobError::Backend {
+                    message: format!("FakeBlobStore 目标路径缺少父目录：{dst}"),
+                    source: None,
+                });
+            };
+            if !directories.contains(parent) {
+                return Err(BlobError::Backend {
+                    message: format!("FakeBlobStore 目标目录不存在：{parent}"),
+                    source: None,
+                });
             }
             if files.contains_key(dst) {
                 if overwrite == Overwrite::Forbid {
@@ -361,17 +422,7 @@ impl BlobStore for FakeBlobStore {
                 return Err(unsupported_fault(&fault, BlobOp::MkdirAll, path));
             }
             let mut directories = self.inner.directories.lock().expect("锁目录表");
-            let trimmed = path.trim_end_matches('/');
-            if trimmed.is_empty() {
-                directories.insert("/".to_owned());
-                return Ok(());
-            }
-            let mut cursor = String::new();
-            for segment in trimmed.split('/').filter(|segment| !segment.is_empty()) {
-                cursor.push('/');
-                cursor.push_str(segment);
-                directories.insert(cursor.clone());
-            }
+            ensure_dir_tree(&mut directories, path);
             Ok(())
         })
     }
@@ -403,5 +454,33 @@ fn unsupported_fault(fault: &BlobFault, operation: BlobOp, path: &str) -> BlobEr
     BlobError::Backend {
         message: format!("FakeBlobStore 故障 {fault:?} 不适用于 {operation:?}（路径 {path}）"),
         source: None,
+    }
+}
+
+/// 返回后端路径的父目录；根路径或无法拆分父目录时返回 `None`。
+fn parent_path(path: &str) -> Option<&str> {
+    let trimmed = path.trim_end_matches('/');
+    if trimmed.is_empty() || trimmed == "/" {
+        return None;
+    }
+    match trimmed.rsplit_once('/') {
+        Some(("", _)) => Some("/"),
+        Some((parent, _)) if !parent.is_empty() => Some(parent),
+        _ => None,
+    }
+}
+
+/// 把 `path` 及其所有祖先目录加入目录表；后端路径统一按 `/` 分隔。
+fn ensure_dir_tree(directories: &mut BTreeSet<String>, path: &str) {
+    let trimmed = path.trim_end_matches('/');
+    if trimmed.is_empty() || trimmed == "/" {
+        directories.insert("/".to_owned());
+        return;
+    }
+    let mut cursor = String::new();
+    for segment in trimmed.split('/').filter(|segment| !segment.is_empty()) {
+        cursor.push('/');
+        cursor.push_str(segment);
+        directories.insert(cursor.clone());
     }
 }

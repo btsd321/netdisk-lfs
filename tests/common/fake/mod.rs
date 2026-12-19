@@ -2,7 +2,7 @@
 //!
 //! - [`bdpan`]：仓库内 bdpan shell 桩的现代化封装（路径、环境变量、调用日志）；
 //! - [`blob`]：内存 [`FakeBlobStore`](blob::FakeBlobStore)，实现 `BlobStore` 并支持故障注入；
-//! - [`webdav`]：绑定 `127.0.0.1:0` 的假 WebDAV 服务，供后续 `WebdavBlobStore` 测试使用。
+//! - [`webdav`]：绑定 `127.0.0.1:0` 的假 WebDAV 服务，供 WebDAV 相关测试使用。
 
 pub mod bdpan;
 pub mod blob;

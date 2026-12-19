@@ -2,7 +2,7 @@
 //! 里的同一套用例，只用 `netdisk_lfs` 的公开 API。
 //!
 //! 这里刻意把后端装进 `Arc<dyn ObjectStore>`，顺带验证 trait 的 dyn 兼容性——
-//! 协议层（B4/B5）就是靠它按配置在具体后端与 [`FakeStore`] 之间切换。
+//! 协议层就是靠它按配置在具体后端与 [`FakeStore`] 之间切换。
 
 use std::sync::Arc;
 

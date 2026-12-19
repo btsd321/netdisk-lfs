@@ -15,6 +15,8 @@ CARGO="${CARGO:-cargo}"
 
 cd -- "$REPO_ROOT"
 
+# info: 以青色 [check] 前缀把消息打印到 stdout。
+# 参数：$* 为要打印的消息正文；无返回值，仅产生 stdout 输出。
 info() { printf '\033[36m[check]\033[0m %s\n' "$*"; }
 
 info "cargo fmt --check"

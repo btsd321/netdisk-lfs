@@ -69,6 +69,7 @@ impl TempDir {
 }
 
 impl Drop for TempDir {
+    /// 递归删除临时目录；目录已不存在时静默跳过，其它清理错误只打印告警。
     fn drop(&mut self) {
         if let Err(err) = std::fs::remove_dir_all(&self.path) {
             // 临时目录可能已经被用例自己删掉；只有其它错误才值得告警。

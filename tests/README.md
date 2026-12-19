@@ -78,25 +78,28 @@ tests/
   `file()` / `calls()` 或注入故障。
 - `FakeBlobStore::new()` 默认无配额（`quota()` 返回 `Unimplemented`）；
   `with_quota_total(total)` 打开配额，`used` 按当前文件字节数实时求和。
-- 状态/操作：`seed_file`、`remove_file`、`files`、`file`、`has_file`、`directories`、
-  `calls`、`clear_calls`。
+- 与真实后端一致，`put_file` / `move_file` 要求目标父目录已存在；测试需先用
+  `seed_dir`（模拟部署预建根目录）或 `mkdir_all` 创建。`seed_file` 会自动补建父目录。
+  缺父目录时返回 `BlobError::Backend` 并在消息中说明「目标目录不存在」。
+- 状态/操作：`seed_file`、`seed_dir`、`remove_file`、`files`、`file`、`has_file`、
+  `directories`、`calls`、`clear_calls`。
 - 故障：`BlobOp::{Stat, PutFile, GetFile, MoveFile, Delete, MkdirAll, Quota, Any}` +
   `BlobFault::{Backend(String), NotFound, AlreadyExists, Slow(Duration),
   PartialWrite(n), TruncateOnRead(n), CorruptOnRead}`。`PartialWrite` 只保存前 N 字节后
   返回后端错误；`TruncateOnRead` / `CorruptOnRead` 仍返回成功，用来验证上层哈希校验；
   `Slow` 延迟后正常执行。注入到不适用的操作上会返回带说明的后端错误，而不是静默吞掉。
-- 被 `CasStore` 契约测试（`unit/cas_contract.rs`）复用；后续分片、续传测试也可直接
-  使用同一份 fake。
+- 被 `CasStore` 契约测试（`unit/cas_contract.rs`）复用。
 
 ### `FakeWebdav`（`fake/webdav.rs`）
 
 - `FakeWebdav::start().await` 在 `127.0.0.1:0` 起 axum 服务，`base_url()` / `url(path)`
-  给出访问地址；Drop 时 abort 后台任务。**不依赖 `src/webdav` 或 `/dav` 模块**，可在
-  后续 `WebdavBlobStore` 测试里直接使用。
+  给出访问地址（`url` 接收解码后的路径并做百分号编码）；Drop 时 abort 后台任务。
+  该服务是独立的测试替身，不依赖具体存储实现。
 - 支持 `HEAD` / `PUT` / `GET`（Range `bytes=start-end`、`bytes=start-`、`bytes=-suffix`，
   越界 416 带 `Content-Range: bytes */total`）/ `MKCOL` / `MOVE` / `DELETE`。
   - `PUT` / `MKCOL` 要求父目录存在（否则 409），`MKCOL` 已存在返回 405，
-    `MOVE` 目标已存在且 `Overwrite: F` 返回 412，`DELETE` 不存在返回 404；
+    `MOVE` 目标已存在且 `Overwrite: F` 返回 412，目标已有集合时 `Overwrite: T`
+    会删除集合并落文件，`DELETE` 不存在返回 404；
   - `MOVE` 解析绝对 URL 或路径形式的 `Destination`，路径按百分号解码；
   - 鉴权：`require_auth(user, pass)` / `clear_auth()`，失败状态码默认 401（带
     `WWW-Authenticate`），可用 `set_auth_failure_status` 改为 403。
@@ -110,6 +113,8 @@ tests/
   - `IgnoreRange` 让带 Range 的 GET 回 200 全量；
   - `TruncateBody(n)` 保留原 `Content-Length` 但正文只发前 N 字节（模拟传输中断）；
   - `PartialPut(n)` 只保存前 N 字节并回 500；
+  - 故障与请求方法不匹配（如对 `GET` 注入 `PartialPut`）时返回 500 诊断正文，
+    不会静默消费规则；
   - `LoseResponse` 先执行请求再断开连接（实现上会在请求处理任务里 panic 以让 hyper
     关闭连接；测试输出会看到一条 panic 日志，测试不会失败），用于模拟「服务端已执行但
     响应丢失」的 MOVE/PUT 重试场景。
@@ -128,15 +133,15 @@ tests/
   `clear_calls()` 清空日志。
 - 常量 `REMOTE_OBJECTS_ROOT` / `REMOTE_TMP_ROOT` 与 `/apps/bdpan/lfs` 约定一致。
 
-## 契约套件与后续后端
+## 契约套件与后端接入
 
 `tests/common/contract.rs` 提供只依赖公开 `ObjectStore` API 的用例：
 `roundtrip`、`idempotent_put`、`missing_exists_none`、`missing_fetch_not_found`、
 `dirty_put_rejected`、`delete_missing_idempotent`、`quota_used_matches_objects`、
 `quota_unimplemented`。`unit/store_contract.rs`（`FakeStore`）与
-`unit/cas_contract.rs`（`CasStore<FakeBlobStore>`）调用同一组函数；后续
-`CasStore<BdpanBlobStore>`、`CasStore<WebdavBlobStore>` 也可以直接包装调用，后端特有
-断言（原始落点、调用次数）留在各自的测试包装里。分片、续传契约由后续分支补充。
+`unit/cas_contract.rs`（`CasStore<FakeBlobStore>`）调用同一组函数；其它
+`ObjectStore` 实现也可以直接包装调用，后端特有断言（原始落点、调用次数）留在各自的
+测试包装里。
 
 ## 真实后端测试门禁（`tests/live/`）
 
@@ -161,7 +166,7 @@ cargo test --test live -- --ignored --nocapture
 ## 常用命令
 
 ```bash
-# 单轮门禁：fmt + clippy(all targets) + 全量 test
+# 单轮门禁：fmt + clippy(all targets, --locked) + 全量 test + doctest
 scripts/check.sh
 
 # 只跑某个 test crate

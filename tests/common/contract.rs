@@ -1,10 +1,10 @@
 //! 存储层 `ObjectStore` 契约套件：同一组用例可以跑任意后端。
 //!
 //! 每个函数只依赖公开的 [`ObjectStore`] API 与本地 [`TempDir`](super::TempDir)，
-//! 不关心后端是 `FakeStore`、`CasStore<FakeBlobStore>` 还是后续的
-//! `CasStore<WebdavBlobStore>`。后端专属的原始路径/调用日志断言留在各测试包装里。
+//! 不关心后端是 `FakeStore`、`CasStore<FakeBlobStore>` 还是其他 `ObjectStore`
+//! 实现。后端专属的原始路径/调用日志断言留在各测试包装里。
 //!
-//! 分片、续传等进阶契约不属于这里（由后续分支补充）。
+//! 分片、续传等进阶契约不在本套件范围内。
 
 use netdisk_lfs::{ObjectStore, Oid, StoreError};
 

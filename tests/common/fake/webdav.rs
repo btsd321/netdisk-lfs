@@ -4,8 +4,7 @@
 //! 可检查的远端文件/目录/请求记录，以及按操作注入的故障（状态码、响应丢失、慢响应、
 //! 忽略 Range、截断响应体、部分 PUT）。
 //!
-//! 这是独立于 `src/webdav` 的测试替身，不依赖未来的 `WebdavBlobStore`；默认用例只连
-//! 本机回环，不访问外网。
+//! 这是独立的测试替身，不依赖具体存储实现；默认用例只连本机回环，不访问外网。
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::SocketAddr;
@@ -61,10 +60,12 @@ pub enum WebdavOp {
 }
 
 impl WebdavOp {
+    /// 判断故障规则是否匹配实际请求方法；`Any` 匹配所有方法。
     fn matches(self, operation: Self) -> bool {
         self == Self::Any || self == operation
     }
 
+    /// 把 HTTP 方法名映射为故障注入匹配用的操作；未知方法返回 `Any`（只匹配 `Any` 规则）。
     fn from_method(method: &str) -> Self {
         match method {
             "HEAD" => Self::Head,
@@ -79,6 +80,9 @@ impl WebdavOp {
 }
 
 /// 可注入的一次性故障/异常行为。
+///
+/// 只适用于特定方法的故障（`IgnoreRange`、`TruncateBody`、`PartialPut`）注入到不匹配的
+/// 请求上时，服务返回 500 诊断响应，而不是静默忽略。
 #[derive(Debug, Clone)]
 pub enum WebdavFault {
     /// 直接返回指定状态码，不执行操作、不改变状态。
@@ -117,12 +121,14 @@ struct ServerState {
 }
 
 impl ServerState {
+    /// 创建含根目录 `/` 的服务状态。
     fn new() -> Self {
         let state = Self::default();
         state.directories.lock().expect("锁假 WebDAV 目录").insert("/".to_owned());
         state
     }
 
+    /// 追加一条故障规则：跳过 `skip` 次匹配请求后，连续 `remaining` 次命中 `fault`。
     fn push_rule(&self, operation: WebdavOp, skip: usize, remaining: usize, fault: WebdavFault) {
         self.faults.lock().expect("锁假 WebDAV 故障").push(FaultRule {
             operation,
@@ -132,6 +138,7 @@ impl ServerState {
         });
     }
 
+    /// 取出下一条匹配 `operation` 的故障并推进计数；没有可用规则时返回 `None`。
     fn take_fault(&self, operation: WebdavOp) -> Option<WebdavFault> {
         let mut rules = self.faults.lock().expect("锁假 WebDAV 故障");
         let mut index = 0;
@@ -193,10 +200,10 @@ impl FakeWebdav {
         format!("http://{}", self.addr)
     }
 
-    /// 拼出指向本服务的完整 URL；`path` 可以是绝对或相对路径。
+    /// 拼出指向本服务的完整 URL；`path` 是解码后的路径，按 URL path 规则百分号编码
+    /// （保留 `/`）。
     pub fn url(&self, path: &str) -> String {
-        let normalized = normalize_decoded_path(path);
-        format!("{}{normalized}", self.base_url())
+        format!("{}{}", self.base_url(), percent_encode_path(path))
     }
 
     /// 要求请求带指定 Basic Auth 凭据；缺失/不匹配时返回 401（可被
@@ -281,11 +288,13 @@ impl FakeWebdav {
 }
 
 impl Drop for FakeWebdav {
+    /// 停掉后台服务任务。
     fn drop(&mut self) {
         self.task.abort();
     }
 }
 
+/// 一次请求的故障执行选项。
 #[derive(Debug, Default)]
 struct ExecOptions {
     ignore_range: bool,
@@ -293,6 +302,7 @@ struct ExecOptions {
     partial_put: Option<usize>,
 }
 
+/// 处理一次 HTTP 请求：记录请求、鉴权、取出故障并分发到具体方法。
 async fn handle(State(state): State<Arc<ServerState>>, request: Request) -> Response {
     let (parts, body) = request.into_parts();
     let body = match axum::body::to_bytes(body, usize::MAX).await {
@@ -336,10 +346,17 @@ async fn handle(State(state): State<Arc<ServerState>>, request: Request) -> Resp
         None => {},
         Some(WebdavFault::Status(status)) => return empty_response(status),
         Some(WebdavFault::Slow(delay)) => tokio::time::sleep(delay).await,
-        Some(WebdavFault::IgnoreRange) => options.ignore_range = true,
-        Some(WebdavFault::TruncateBody(bytes)) => options.truncate_body = Some(bytes),
-        Some(WebdavFault::PartialPut(bytes)) => options.partial_put = Some(bytes),
         Some(WebdavFault::LoseResponse) => lose_response = true,
+        Some(WebdavFault::IgnoreRange) if operation == WebdavOp::Get => {
+            options.ignore_range = true;
+        },
+        Some(WebdavFault::TruncateBody(bytes)) if operation == WebdavOp::Get => {
+            options.truncate_body = Some(bytes);
+        },
+        Some(WebdavFault::PartialPut(bytes)) if operation == WebdavOp::Put => {
+            options.partial_put = Some(bytes);
+        },
+        Some(other) => return unsupported_fault_response(&other, operation),
     }
 
     let mut response = execute(&state, &method, &path, &parts.headers, body, &options);
@@ -352,6 +369,7 @@ async fn handle(State(state): State<Arc<ServerState>>, request: Request) -> Resp
     response
 }
 
+/// 按 HTTP 方法分发到对应 handler；未知方法返回 405。
 fn execute(
     state: &ServerState,
     method: &Method,
@@ -371,6 +389,7 @@ fn execute(
     }
 }
 
+/// 处理 HEAD：存在文件返回长度，目录返回 0，不存在 404。
 fn handle_head(state: &ServerState, path: &str) -> Response {
     let directories = state.directories.lock().expect("锁假 WebDAV 目录");
     let files = state.files.lock().expect("锁假 WebDAV 文件");
@@ -391,6 +410,7 @@ fn handle_head(state: &ServerState, path: &str) -> Response {
     empty_response(StatusCode::NOT_FOUND)
 }
 
+/// 处理 GET：支持单个 Range、越界 416 与 `IgnoreRange` 选项。
 fn handle_get(
     state: &ServerState,
     path: &str,
@@ -430,6 +450,7 @@ fn handle_get(
     builder.body(Body::from(payload)).expect("构造 GET 响应")
 }
 
+/// 处理 PUT：要求目标父目录存在且目标不是目录；`PartialPut` 只保存前缀并回 500。
 fn handle_put(state: &ServerState, path: &str, body: Vec<u8>, options: &ExecOptions) -> Response {
     let directories = state.directories.lock().expect("锁假 WebDAV 目录");
     if directories.contains(path) {
@@ -439,7 +460,6 @@ fn handle_put(state: &ServerState, path: &str, body: Vec<u8>, options: &ExecOpti
     if !parent_ok {
         return empty_response(StatusCode::CONFLICT);
     }
-    drop(directories);
     let mut files = state.files.lock().expect("锁假 WebDAV 文件");
     if let Some(bytes) = options.partial_put {
         let kept = bytes.min(body.len());
@@ -451,6 +471,7 @@ fn handle_put(state: &ServerState, path: &str, body: Vec<u8>, options: &ExecOpti
     empty_response(if existed { StatusCode::NO_CONTENT } else { StatusCode::CREATED })
 }
 
+/// 处理 MKCOL：单级创建集合，已存在返回 405，父目录不存在返回 409。
 fn handle_mkcol(state: &ServerState, path: &str) -> Response {
     let mut directories = state.directories.lock().expect("锁假 WebDAV 目录");
     let files = state.files.lock().expect("锁假 WebDAV 文件");
@@ -465,6 +486,7 @@ fn handle_mkcol(state: &ServerState, path: &str) -> Response {
     empty_response(StatusCode::CREATED)
 }
 
+/// 处理 MOVE：解析 Destination/Overwrite，处理目标文件或目录冲突并保持两张表一致。
 fn handle_move(state: &ServerState, path: &str, headers: &HeaderMap) -> Response {
     let Some(destination) =
         headers.get("destination").and_then(|value| value.to_str().ok()).map(destination_path)
@@ -476,7 +498,7 @@ fn handle_move(state: &ServerState, path: &str, headers: &HeaderMap) -> Response
         .and_then(|value| value.to_str().ok())
         .is_none_or(|value| !value.eq_ignore_ascii_case("F"));
 
-    let directories = state.directories.lock().expect("锁假 WebDAV 目录");
+    let mut directories = state.directories.lock().expect("锁假 WebDAV 目录");
     let parent_ok = parent_path(&destination).is_some_and(|parent| directories.contains(&parent));
     if !parent_ok {
         return empty_response(StatusCode::CONFLICT);
@@ -492,18 +514,28 @@ fn handle_move(state: &ServerState, path: &str, headers: &HeaderMap) -> Response
             StatusCode::PRECONDITION_FAILED
         });
     }
-    let existed = files.contains_key(&destination);
+    let destination_is_dir = directories.contains(&destination);
+    let destination_is_file = files.contains_key(&destination);
+    let existed = destination_is_dir || destination_is_file;
     if existed {
         if !overwrite {
             return empty_response(StatusCode::PRECONDITION_FAILED);
         }
-        files.remove(&destination);
+        if destination_is_dir {
+            let prefix = format!("{destination}/");
+            files.retain(|candidate, _| !candidate.starts_with(&prefix));
+            directories
+                .retain(|candidate| candidate != &destination && !candidate.starts_with(&prefix));
+        } else {
+            files.remove(&destination);
+        }
     }
     files.remove(path);
     files.insert(destination, contents);
     empty_response(if existed { StatusCode::NO_CONTENT } else { StatusCode::CREATED })
 }
 
+/// 处理 DELETE：删除文件或集合（递归清理子项）；不存在返回 404。
 fn handle_delete(state: &ServerState, path: &str) -> Response {
     let mut directories = state.directories.lock().expect("锁假 WebDAV 目录");
     let mut files = state.files.lock().expect("锁假 WebDAV 文件");
@@ -519,6 +551,7 @@ fn handle_delete(state: &ServerState, path: &str) -> Response {
     empty_response(StatusCode::NOT_FOUND)
 }
 
+/// 把响应正文截到前 `bytes` 字节但保留原 `Content-Length`，模拟传输中断。
 async fn truncate_body(response: Response, bytes: usize) -> Response {
     let (parts, body) = response.into_parts();
     let Ok(body) = axum::body::to_bytes(body, usize::MAX).await else {
@@ -539,15 +572,21 @@ async fn truncate_body(response: Response, bytes: usize) -> Response {
     Response::from_parts(parts, Body::new(payload))
 }
 
+/// 构造无正文响应。
 fn empty_response(status: StatusCode) -> Response {
     Response::builder().status(status).body(Body::empty()).expect("构造空响应")
 }
 
+/// 单个 Range 头的解析结果。
 enum RangeResult {
+    /// 合法闭区间 `bytes=start-end`。
     Partial { start: usize, end: usize },
+    /// 起点越界或后缀为 0。
     Unsatisfiable,
 }
 
+/// 解析单个 `bytes=` Range；非法或多区间返回 `None`（按无 Range 处理），越界返回
+/// [`RangeResult::Unsatisfiable`]。
 fn parse_range(header: &str, total: usize) -> Option<RangeResult> {
     let spec = header.strip_prefix("bytes=")?;
     let first = spec.split(',').next()?.trim();
@@ -572,10 +611,37 @@ fn parse_range(header: &str, total: usize) -> Option<RangeResult> {
     Some(RangeResult::Partial { start, end })
 }
 
+/// 把解码后的路径按 URL path 规则百分号编码：保留 `/` 与 unreserved 字符，其余字节
+/// 逐字节编码为大写 `%XX`。
+fn percent_encode_path(path: &str) -> String {
+    let normalized = normalize_decoded_path(path);
+    let mut encoded = String::with_capacity(normalized.len());
+    for byte in normalized.bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' | b'/' => {
+                encoded.push(char::from(byte));
+            },
+            _ => encoded.push_str(&format!("%{byte:02X}")),
+        }
+    }
+    encoded
+}
+
+/// 故障与请求方法不匹配时返回 500 诊断响应，避免测试注入被静默吞掉。
+fn unsupported_fault_response(fault: &WebdavFault, operation: WebdavOp) -> Response {
+    Response::builder()
+        .status(StatusCode::INTERNAL_SERVER_ERROR)
+        .header(CONTENT_TYPE, "text/plain; charset=utf-8")
+        .body(Body::from(format!("FakeWebdav 故障 {fault:?} 不适用于 {operation:?}")))
+        .expect("构造故障诊断响应")
+}
+
+/// 解码并规范化请求 URI 路径。
 fn decode_request_path(raw: &str) -> String {
     normalize_decoded_path(&percent_decode(raw))
 }
 
+/// 规范化解码后的路径：确保 `/` 开头并去掉多余尾部 `/`（根路径保持 `/`）。
 fn normalize_decoded_path(path: &str) -> String {
     let mut normalized = if path.is_empty() {
         "/".to_owned()
@@ -590,6 +656,7 @@ fn normalize_decoded_path(path: &str) -> String {
     normalized
 }
 
+/// 从 `Destination` 头（绝对 URL 或路径）提取解码后的路径，忽略查询串与片段。
 fn destination_path(value: &str) -> String {
     let path = match value.split_once("://") {
         Some((_, rest)) => match rest.find('/') {
@@ -602,6 +669,7 @@ fn destination_path(value: &str) -> String {
     decode_request_path(path)
 }
 
+/// 返回路径的父目录；根路径或无法拆分时返回 `None`。
 fn parent_path(path: &str) -> Option<String> {
     if path == "/" {
         return None;
@@ -613,6 +681,7 @@ fn parent_path(path: &str) -> Option<String> {
     }
 }
 
+/// 把 `path` 及其所有祖先目录加入集合。
 fn ensure_dir_tree(directories: &mut BTreeSet<String>, path: &str) {
     let mut current = normalize_decoded_path(path);
     loop {
@@ -624,6 +693,7 @@ fn ensure_dir_tree(directories: &mut BTreeSet<String>, path: &str) {
     }
 }
 
+/// 把 `%XX` 转义解码为 UTF-8 字符串；非法转义按原样保留。
 fn percent_decode(input: &str) -> String {
     let bytes = input.as_bytes();
     let mut output = Vec::with_capacity(bytes.len());
@@ -644,6 +714,7 @@ fn percent_decode(input: &str) -> String {
     String::from_utf8_lossy(&output).into_owned()
 }
 
+/// 单个十六进制字符转数值。
 fn hex_value(byte: u8) -> Option<u8> {
     match byte {
         b'0'..=b'9' => Some(byte - b'0'),
