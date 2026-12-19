@@ -25,14 +25,16 @@
   `[storage] backend` 改回 `bdpan` 走 CLI。两条通道读写同一份内容寻址目录（OpenList
   专用用户 `base_path = /bdpan/lfs`，对应百度网盘 `/apps/bdpan/lfs`），切换后端不需要
   搬迁对象。
-- **配置**：`[storage]` 选择 `backend`（默认 `webdav`）、`max_object_bytes`（必填，
+- **配置**：`[storage]` 选择 `backend`（默认 `webdav`）、`max_object_bytes`（缺省 `0`，
   `0` 表示不限制）、`chunk_size_bytes`（默认 2 GiB，上限 32 GiB）；bdpan 与 WebDAV 参数
-  分别在 `[storage.bdpan]`、`[storage.webdav]`。旧版扁平 `[storage]` 字段已破坏性移除，
-  迁移见 [docs/deploy.md](docs/deploy.md)。
+  分别在 `[storage.bdpan]`、`[storage.webdav]`。只校验当前 `backend` 选中的 section，
+  另一段可原样保留便于切换。旧版扁平 `[storage]` 字段已破坏性移除，迁移见
+  [docs/deploy.md](docs/deploy.md)。
 - **大对象分片**：不超过 `chunk_size_bytes` 的对象直传 `objects/`；更大的对象由服务端切成
   固定大小分片、按内容 sha256 寻址写到 `chunks/`，最后提交 `manifests/` 清单，对客户端仍是
-  单个逻辑对象。默认分片可支持远超 64 GiB 的单文件（受 1 MiB 清单上限与本地磁盘约束）；
-  `bdpan` 的单文件上限只作用在物理分片上。分片没有引用计数/GC，删除对象不会回收共享分片。
+  单个逻辑对象。默认分片可支持远超 64 GiB 的单个逻辑对象（受 1 MiB 清单上限与本地磁盘
+  约束）；`bdpan`/OpenList 的物理单文件上限（约 64 GiB）只作用在每个物理分片上。分片没有
+  引用计数/GC，删除对象不会回收共享分片。
 - **下载续传**：WebDAV 后端支持 Range 断点续传（直接对象与分片对象），缓存中的 `.part`
   在可续传失败（断连、超时、429/5xx）时保留、下次请求从已有长度继续；不可续传失败
   （404、哈希不符、损坏清单等）会删除。`bdpan` 不支持 Range，失败后仍清理 `.part`。
@@ -93,10 +95,13 @@ git lfs push --all origin main
   （system unit、`Restart=always`、只监听回环，对外一律经反向代理；读取可选的
   `EnvironmentFile=-/etc/netdisk-lfs/webdav.env`）
 - 配置样例：[config.toml.example](config.toml.example)
-  （复制到 `/etc/netdisk-lfs/config.toml`，权限 `600`；WebDAV 口令放权限 `600` 的
-  `/etc/netdisk-lfs/webdav.env`，内容形如 `NETDISK_LFS_WEBDAV_PASSWORD=...`）
+  （复制到 `/etc/netdisk-lfs/config.toml`，权限 `600`；默认 `webdav` 时 WebDAV 口令放
+  权限 `600` 的 `/etc/netdisk-lfs/webdav.env`，内容形如
+  `NETDISK_LFS_WEBDAV_PASSWORD=...`）
 - 一键脚本：[scripts/deploy.sh](scripts/deploy.sh) / [scripts/uninstall.sh](scripts/uninstall.sh)
-  （默认装到 `/opt/netdisk-lfs`；卸载默认保留配置与数据）
+  （默认装到 `/opt/netdisk-lfs`；卸载默认保留配置与数据。默认 `webdav` 安装前可设置
+  `NETDISK_LFS_WEBDAV_PASSWORD`，或先按 [docs/deploy.md](docs/deploy.md) 3.2 创建
+  `/etc/netdisk-lfs/webdav.env`；`bdpan` 后端不要求口令文件）
 - 账户库：`/var/lib/netdisk-lfs/accounts.db`（**必须纳入备份**，与可随时清空的缓存不同；
   见 [docs/accounts.md](docs/accounts.md) 第 8 节）
 - 观测端点：`GET /healthz`（无认证；返回 `status`、`backend`、`backend_kind`、`cache_enabled`，

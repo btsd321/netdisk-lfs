@@ -16,7 +16,7 @@
 - **存储通道受控**：对象只能经两条获批通道读写：`bdpan` CLI 子进程（作用域固定为网盘 `/apps/bdpan/`），或 WebDAV（OpenList，专用用户 `base_path=/bdpan/lfs`）。两者都藏在 `BlobStore` 适配层之后，handler 不得直接 `Command::new` 或发 HTTP。禁止绕过适配层直连百度开放平台 API，除非同时提交新的 ADR。
 - **协议以官方规范为准**：Git LFS batch API 见 `.agents/specs/api.md`，任何端点行为变更先改文档再改代码。
 - **内容寻址不可妥协**：对象路径由 oid（sha256）决定，上传必须校验哈希后再落最终路径，禁止「先写最终路径再校验」。分片同样按内容 sha256 寻址（`chunks/<aa>/<bb>/<chunk_oid>`），整对象 sha256 校验通过后才提交 `manifests/`。
-- **后端与分片约束**：`[storage] backend` 默认 `webdav`、可切 `bdpan`；`max_object_bytes` 必填，`0` = 不限制逻辑对象总大小（非 0 超限 422）；`chunk_size_bytes` 默认 2 GiB、必须 >0 且 ≤32 GiB，超过阈值的逻辑对象走分片 + manifest。`bdpan` 的单文件上限仍作用在每个直接对象/物理分片上；OpenList WebDAV 上传仍会整包落临时目录。分片无引用计数/GC，清单有 1 MiB 上限。`[storage.bdpan]` / `[storage.webdav]` 只要出现就会被解析与校验；旧版扁平 storage 字段会被拒绝（见 `config.toml.example`）。超时按后端各自参数推导：bdpan 用 `bdpan_timeout_secs`（默认 300s）+ 大小/`bdpan_min_throughput_bytes_per_sec`（默认 100 KiB/s）；WebDAV 用 `timeout_secs`（默认 300s）+ 分片大小/`min_throughput_bytes_per_sec`（默认 100 KiB/s）；0 表示关闭对应项。
+- **后端与分片约束**：`[storage] backend` 默认 `webdav`、可切 `bdpan`；`max_object_bytes` 缺省 0（可省略，`0` = 不限制逻辑对象总大小；非 0 超限 422）；`chunk_size_bytes` 默认 2 GiB、必须 >0 且 ≤32 GiB，超过阈值的逻辑对象走分片 + manifest。`bdpan`/OpenList 的物理单文件上限（约 64 GiB）仍作用在每个直接对象/物理分片上；OpenList WebDAV 上传仍会整包落临时目录。分片无引用计数/GC，清单有 1 MiB 上限。只解析/校验当前 `backend` 选中的 section，另一段可保留便于切换（切换后新段才被要求）；旧版扁平 storage 字段会被拒绝（见 `config.toml.example`）。超时按后端各自参数推导：bdpan 用 `bdpan_timeout_secs`（默认 300s）+ 大小/`bdpan_min_throughput_bytes_per_sec`（默认 100 KiB/s）；WebDAV 用 `timeout_secs`（默认 300s）+ 分片大小/`min_throughput_bytes_per_sec`（默认 100 KiB/s）；0 表示关闭对应项。
 - **缓存 `.part` 的保留语义**：WebDAV 可续传失败（断连、超时、429/5xx）保留 `.part`（分片对象另有 `.chunks.part` sidecar）供下次 Range 续传；404、哈希不符、损坏清单等不可续传失败必须删除。`bdpan` 不支持 Range，失败仍删除 `.part`。
 
 ## 目录
