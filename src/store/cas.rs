@@ -2,26 +2,59 @@
 //!
 //! 这里承接原 `BdpanStore` 的全部状态机：上传先校验 sha256、同 oid 单飞、幂等探测、
 //! `tmp/<oid>` 残留清理、上传后回读确认、失败清理，以及下载后的 sha256 复核。
-//! 后端差异（子进程/HTTP、超时重试与错误分类）留在 [`BlobStore`] 实现里。
+//! 大于分片阈值的逻辑对象改走「分片 + 清单」布局：分片按内容寻址可跨对象复用，
+//! 清单最后提交，下载时逐片校验后拼接并复核整对象哈希。后端差异（子进程/HTTP、
+//! 超时重试与错误分类）留在 [`BlobStore`] 实现里。
 
 use std::collections::HashMap;
 use std::io::ErrorKind;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
 
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::Mutex as AsyncMutex;
 use tracing::{Instrument, Span};
 
+use crate::store::manifest::{Manifest, ManifestChunk};
 use crate::store::{
-    BlobError, BlobStore, DurationTimer, ObjectMeta, ObjectStore, Oid, Overwrite, Quota,
-    StoreError, StoreFuture, hash_file, object_path,
+    BlobError, BlobStore, DEFAULT_CHUNK_SIZE_BYTES, DurationTimer, HASH_BUFFER_BYTES, ObjectMeta,
+    ObjectStore, Oid, Overwrite, Quota, Sha256Writer, StoreError, StoreFuture, chunk_path,
+    hash_file, manifest_path, object_path,
 };
+
+/// 上传中转里分片子目录名：`<tmp_root>/chunks/<chunk_oid>`。
+const TMP_CHUNKS_DIR: &str = "chunks";
+
+/// 上传中转里清单子目录名：`<tmp_root>/manifests/<oid>`。
+const TMP_MANIFESTS_DIR: &str = "manifests";
+
+/// 单个清单允许的最大字节数（1 MiB）。
+///
+/// 清单只在内存里解析，必须设上界避免损坏/恶意远端文件把进程内存吃满；默认 2 GiB
+/// 分片时 1 MiB 足以容纳上万个分片（对应 20 TiB 级对象）。
+const MAX_MANIFEST_BYTES: usize = 1024 * 1024;
+
+/// `CasStore::with_chunk_size` 的失败原因：分片阈值必须大于 0。
+///
+/// 0 会让分片数量计算出现除零；这里在构造期直接拒绝，而不是定义「0 = 不分片」之类
+/// 容易误用的语义。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error("chunk 大小必须大于 0")]
+pub struct ChunkSizeError;
 
 /// 通用内容寻址对象存储。
 ///
-/// 对象布局沿用直接布局 `<objects_root>/objects/<aa>/<bb>/<oid>`，上传中转在
-/// `<tmp_root>/<oid>`；两个根都由构造时去掉尾斜杠，避免拼出 `//`。[`BlobStore`]
-/// 只看到拼好的完整后端路径，不理解 oid。
+/// 对象布局：
+///
+/// - 直接对象（`size <= chunk_size`）：`<objects_root>/objects/<aa>/<bb>/<oid>`；
+/// - 分片清单：`<objects_root>/manifests/<aa>/<bb>/<oid>`；
+/// - 分片数据：`<objects_root>/chunks/<aa>/<bb>/<chunk_oid>`，`chunk_oid = sha256(分片)`；
+/// - 上传中转：直接对象 `<tmp_root>/<oid>`、分片 `<tmp_root>/chunks/<chunk_oid>`、
+///   清单 `<tmp_root>/manifests/<oid>`。
+///
+/// 两个根都由构造时去掉尾斜杠，避免拼出 `//`。[`BlobStore`] 只看到拼好的完整后端
+/// 路径，不理解 oid。
 ///
 /// 两个根（尤其是 `tmp_root`）假定已由部署创建；对象分片目录在 `put` 时由
 /// [`BlobStore::mkdir_all`] 创建。
@@ -34,6 +67,8 @@ pub struct CasStore<B> {
     objects_root: String,
     /// 上传中转根，如 `/apps/bdpan/lfs/tmp`。
     tmp_root: String,
+    /// 分片阈值（字节）：逻辑对象大小超过该值才进入分片布局。
+    chunk_size_bytes: u64,
     /// 每个 oid 一把锁：同一对象的 `put` 在进程内全程串行。
     ///
     /// 并发 put 共享 `tmp/<oid>` 这一条非独占中转路径，没有锁时「先清残留再上传」
@@ -42,6 +77,9 @@ pub struct CasStore<B> {
     /// 增长，同时不改变同 oid 并发串行语义。跨进程/多实例竞态由 `move_file` 的
     /// `AlreadyExists` + 回读复核兜底。
     put_locks: AsyncMutex<HashMap<Oid, Weak<AsyncMutex<()>>>>,
+    /// 每个分片 oid 一把锁：不同逻辑对象可能共享同一条 `tmp/chunks/<chunk_oid>`，
+    /// 并发的分片上传必须串行，避免「清残留」删掉对方的在途分片。
+    chunk_locks: AsyncMutex<HashMap<Oid, Weak<AsyncMutex<()>>>>,
 }
 
 impl<B> CasStore<B> {
@@ -54,8 +92,29 @@ impl<B> CasStore<B> {
             blob,
             objects_root: objects_root.into().trim_end_matches('/').to_owned(),
             tmp_root: tmp_root.into().trim_end_matches('/').to_owned(),
+            chunk_size_bytes: DEFAULT_CHUNK_SIZE_BYTES,
             put_locks: AsyncMutex::new(HashMap::new()),
+            chunk_locks: AsyncMutex::new(HashMap::new()),
         }
+    }
+
+    /// 覆盖默认的分片阈值（2 GiB）。
+    ///
+    /// 供后续配置层与测试注入小分片；构造本身仍不触发 IO。
+    ///
+    /// # Errors
+    /// `chunk_size_bytes` 为 0 时返回 [`ChunkSizeError`]，避免分片计算除零。
+    pub fn with_chunk_size(mut self, chunk_size_bytes: u64) -> Result<Self, ChunkSizeError> {
+        if chunk_size_bytes == 0 {
+            return Err(ChunkSizeError);
+        }
+        self.chunk_size_bytes = chunk_size_bytes;
+        Ok(self)
+    }
+
+    /// 当前分片阈值（字节）。
+    pub fn chunk_size_bytes(&self) -> u64 {
+        self.chunk_size_bytes
     }
 
     /// 最终对象的远端绝对路径：`<objects_root>/objects/<aa>/<bb>/<oid>`。
@@ -64,11 +123,35 @@ impl<B> CasStore<B> {
         format!("{}/{}", self.objects_root, object_path(oid))
     }
 
+    /// 分片清单的远端绝对路径：`<objects_root>/manifests/<aa>/<bb>/<oid>`。
+    fn remote_manifest(&self, oid: &Oid) -> String {
+        format!("{}/{}", self.objects_root, manifest_path(oid))
+    }
+
+    /// 分片数据的远端绝对路径：`<objects_root>/chunks/<aa>/<bb>/<chunk_oid>`。
+    fn remote_chunk(&self, chunk_oid: &Oid) -> String {
+        format!("{}/{}", self.objects_root, chunk_path(chunk_oid))
+    }
+
+    /// 由内容寻址相对路径推出它所在目录的远端绝对路径。
+    fn remote_dir_for(&self, relative: &str) -> String {
+        let dir = relative.rsplit_once('/').map_or(relative, |(dir, _)| dir);
+        format!("{}/{dir}", self.objects_root)
+    }
+
     /// 对象所在的分片目录；`move` 的目标目录由它拼出。
     fn remote_object_dir(&self, oid: &Oid) -> String {
-        let path = object_path(oid);
-        let dir = path.rsplit_once('/').map_or(path.as_str(), |(dir, _)| dir);
-        format!("{}/{dir}", self.objects_root)
+        self.remote_dir_for(&object_path(oid))
+    }
+
+    /// 清单所在的分片目录。
+    fn remote_manifest_dir(&self, oid: &Oid) -> String {
+        self.remote_dir_for(&manifest_path(oid))
+    }
+
+    /// 分片所在的分片目录。
+    fn remote_chunk_dir(&self, chunk_oid: &Oid) -> String {
+        self.remote_dir_for(&chunk_path(chunk_oid))
     }
 
     /// 上传中转文件的远端绝对路径：`<tmp_root>/<oid>`。
@@ -76,12 +159,45 @@ impl<B> CasStore<B> {
         format!("{}/{}", self.tmp_root, oid)
     }
 
+    /// 分片上传中转文件的远端绝对路径：`<tmp_root>/chunks/<chunk_oid>`。
+    fn remote_tmp_chunk(&self, chunk_oid: &Oid) -> String {
+        format!("{}/{TMP_CHUNKS_DIR}/{}", self.tmp_root, chunk_oid)
+    }
+
+    /// 清单上传中转文件的远端绝对路径：`<tmp_root>/manifests/<oid>`。
+    fn remote_tmp_manifest(&self, oid: &Oid) -> String {
+        format!("{}/{TMP_MANIFESTS_DIR}/{}", self.tmp_root, oid)
+    }
+
+    /// 分片上传中转目录。
+    fn remote_tmp_chunks_dir(&self) -> String {
+        format!("{}/{TMP_CHUNKS_DIR}", self.tmp_root)
+    }
+
+    /// 清单上传中转目录。
+    fn remote_tmp_manifests_dir(&self) -> String {
+        format!("{}/{TMP_MANIFESTS_DIR}", self.tmp_root)
+    }
+
     /// 取（或创建）某个 oid 的进程内互斥锁。
     ///
     /// map 只保存 `Weak`：持有锁的 put 完成后强引用释放，条目在下次取锁时被清理，
     /// 不会随处理过的 oid 数量单调增长；同一个 oid 的并发 put 仍共享同一把锁。
     async fn oid_lock(&self, oid: &Oid) -> Arc<AsyncMutex<()>> {
-        let mut locks = self.put_locks.lock().await;
+        Self::lock_from(&self.put_locks, oid).await
+    }
+
+    /// 取（或创建）某个分片 oid 的进程内互斥锁。
+    async fn chunk_lock(&self, chunk_oid: &Oid) -> Arc<AsyncMutex<()>> {
+        Self::lock_from(&self.chunk_locks, chunk_oid).await
+    }
+
+    /// 从弱引用锁表里取锁或新建；清理已释放的条目。
+    async fn lock_from(
+        locks: &AsyncMutex<HashMap<Oid, Weak<AsyncMutex<()>>>>,
+        oid: &Oid,
+    ) -> Arc<AsyncMutex<()>> {
+        let mut locks = locks.lock().await;
         locks.retain(|_, lock| lock.strong_count() > 0);
         if let Some(lock) = locks.get(oid).and_then(Weak::upgrade) {
             return lock;
@@ -94,12 +210,62 @@ impl<B> CasStore<B> {
 
 impl<B: BlobStore> CasStore<B> {
     async fn exists_inner(&self, oid: &Oid) -> Result<Option<ObjectMeta>, StoreError> {
+        // 清单优先：清单存在就代表对象已提交，损坏按错误上报，不能退回直接对象。
+        if let Some(manifest) = self.load_manifest(oid).await? {
+            return Ok(Some(ObjectMeta::new(manifest.size)));
+        }
         let remote = self.remote_object(oid);
         let size = self.blob.stat(&remote).await.map_err(map_blob_error)?;
         Ok(size.map(ObjectMeta::new))
     }
 
-    async fn put_inner(&self, oid: &Oid, local_source: &Path) -> Result<(), StoreError> {
+    /// 读取并校验清单；`Ok(None)` 只表示清单文件确实不存在。
+    ///
+    /// 文件存在但无法下载、超过大小上限或 JSON/结构校验失败都返回错误，避免损坏的
+    /// 清单被当成「没有分片对象」而悄悄退回直接对象或误报对象不存在。
+    async fn load_manifest(&self, oid: &Oid) -> Result<Option<Manifest>, StoreError> {
+        let remote = self.remote_manifest(oid);
+        let Some(size) = self.blob.stat(&remote).await.map_err(map_blob_error)? else {
+            return Ok(None);
+        };
+        if size > u64::try_from(MAX_MANIFEST_BYTES).unwrap_or(u64::MAX) {
+            return Err(StoreError::Backend {
+                message: format!("清单 {remote} 大小 {size} 超过上限 {MAX_MANIFEST_BYTES} 字节"),
+                source: None,
+            });
+        }
+        let temp = LocalTempFile::new("manifest-read");
+        match self.blob.get_file(&remote, temp.path(), size).await {
+            Ok(()) => {},
+            Err(BlobError::NotFound { .. }) => {
+                // stat 之后消失：若退回直接对象/NotFound，已提交对象可能被误报成未上传。
+                return Err(StoreError::Backend {
+                    message: format!("清单 {remote} 在读取期间消失"),
+                    source: None,
+                });
+            },
+            Err(err) => return Err(map_blob_error(err)),
+        }
+        let bytes = read_limited(temp.path(), MAX_MANIFEST_BYTES)
+            .await
+            .map_err(|err| StoreError::io(temp.path(), err))?;
+        if bytes.len() as u64 != size {
+            return Err(StoreError::Backend {
+                message: format!(
+                    "清单 {remote} 实际读取 {} 字节，与探测大小 {size} 不符",
+                    bytes.len()
+                ),
+                source: None,
+            });
+        }
+        let manifest = Manifest::from_bytes(&bytes, oid).map_err(|err| StoreError::Backend {
+            message: format!("清单 {remote} 无效：{err}"),
+            source: Some(Box::new(err)),
+        })?;
+        Ok(Some(manifest))
+    }
+
+    async fn put_inner(&self, oid: &Oid, local_source: &Path, size: u64) -> Result<(), StoreError> {
         // 内容寻址第一条：先校验来源文件的哈希，不符就根本不碰后端。
         let digest =
             hash_file(local_source).await.map_err(|err| StoreError::io(local_source, err))?;
@@ -113,10 +279,20 @@ impl<B: BlobStore> CasStore<B> {
         let _guard = lock.lock().await;
 
         // 幂等：同 oid 的内容必然相同，已有对象不值得再花一次 4 GiB 的上行带宽。
-        if self.exists(oid).await?.is_some() {
+        if self.exists_inner(oid).await?.is_some() {
             return Ok(());
         }
 
+        if size <= self.chunk_size_bytes {
+            return self.put_direct_locked(oid, local_source).await;
+        }
+        self.put_chunked_locked(oid, local_source, size).await
+    }
+
+    /// 直接对象上传状态机：`tmp/<oid>` → `objects/.../<oid>`。
+    ///
+    /// 调用方已持有同 oid 锁、完成哈希校验与幂等探测。
+    async fn put_direct_locked(&self, oid: &Oid, local_source: &Path) -> Result<(), StoreError> {
         let tmp = self.remote_tmp(oid);
         let dir = self.remote_object_dir(oid);
         let object = self.remote_object(oid);
@@ -137,7 +313,7 @@ impl<B: BlobStore> CasStore<B> {
                 Err(err @ BlobError::AlreadyExists { .. }) => {
                     // 目标已有同名文件 = 另一个进程（或列表上限）已经把同一 oid 落好了。
                     // move 不覆盖，这里按幂等成功处理，顺手清掉自己的中转文件。
-                    if self.exists(oid).await?.is_some() {
+                    if self.exists_inner(oid).await?.is_some() {
                         tracing::debug!(object = %object, error = %err, "move 目标已存在，按幂等上传处理");
                         self.remove_remote_quietly(&tmp, "move 冲突后清理中转文件").await;
                         return Ok(());
@@ -147,7 +323,7 @@ impl<B: BlobStore> CasStore<B> {
                 Err(err) => return Err(map_blob_error(err)),
             }
             // 回读确认：后端说成功不等于对象真的在最终路径上。
-            match self.exists(oid).await? {
+            match self.exists_inner(oid).await? {
                 Some(_) => Ok(()),
                 None => Err(StoreError::Backend {
                     message: format!("上传后回读 {object} 不存在"),
@@ -163,20 +339,254 @@ impl<B: BlobStore> CasStore<B> {
         outcome
     }
 
-    async fn fetch_inner(&self, oid: &Oid, dest: &Path) -> Result<(), StoreError> {
-        let Some(meta) = self.exists(oid).await? else {
-            return Err(StoreError::NotFound { oid: oid.clone() });
-        };
-        // 在 fetch 的 span 上补一个对象大小，便于事后核对「下载了多少字节」。
-        Span::current().record("bytes", meta.size);
+    /// 大对象分片上传：逐片生成临时文件 → 按内容寻址复用/上传分片 → 最后提交清单。
+    ///
+    /// 分片先于清单落最终路径；清单的 `move_file` 成功是唯一提交点，任何中途失败
+    /// 都不会留下可见的半截对象。本次创建的本地临时文件由 [`LocalTempFile`] 在成功、
+    /// 失败、future 取消时清理；远端 `tmp/chunks`、`tmp/manifests` 残留由下次同内容
+    /// 上传前的清理兜底（与直接对象 `tmp/<oid>` 的崩溃恢复策略一致）。
+    async fn put_chunked_locked(
+        &self,
+        oid: &Oid,
+        local_source: &Path,
+        size: u64,
+    ) -> Result<(), StoreError> {
+        let tmp_chunks_dir = self.remote_tmp_chunks_dir();
+        self.blob.mkdir_all(&tmp_chunks_dir).await.map_err(map_blob_error)?;
 
-        if let Some(parent) = dest.parent().filter(|parent| !parent.as_os_str().is_empty()) {
-            tokio::fs::create_dir_all(parent).await.map_err(|err| StoreError::io(parent, err))?;
+        let mut source = tokio::fs::File::open(local_source)
+            .await
+            .map_err(|err| StoreError::io(local_source, err))?;
+        let mut buffer = vec![0_u8; HASH_BUFFER_BYTES];
+        let mut chunks = Vec::new();
+        let mut remaining = size;
+        while remaining > 0 {
+            let chunk_len = remaining.min(self.chunk_size_bytes);
+            let temp = LocalTempFile::new("chunk-upload");
+            let chunk_digest = {
+                let mut out = tokio::fs::File::create(temp.path())
+                    .await
+                    .map_err(|err| StoreError::io(temp.path(), err))?;
+                let mut hasher = Sha256Writer::new();
+                let mut left = chunk_len;
+                while left > 0 {
+                    let want =
+                        if left < buffer.len() as u64 { left as usize } else { buffer.len() };
+                    let read = source
+                        .read(&mut buffer[..want])
+                        .await
+                        .map_err(|err| StoreError::io(local_source, err))?;
+                    if read == 0 {
+                        return Err(StoreError::io(
+                            local_source,
+                            std::io::Error::new(
+                                ErrorKind::UnexpectedEof,
+                                "本地源文件在分片读取时提前结束",
+                            ),
+                        ));
+                    }
+                    hasher.update(&buffer[..read]);
+                    out.write_all(&buffer[..read])
+                        .await
+                        .map_err(|err| StoreError::io(temp.path(), err))?;
+                    left = left.saturating_sub(read as u64);
+                }
+                out.flush().await.map_err(|err| StoreError::io(temp.path(), err))?;
+                drop(out);
+                hasher.finish()
+            };
+            let chunk_oid = Oid::parse(&chunk_digest).map_err(|err| StoreError::Backend {
+                message: format!("计算分片哈希得到非法 oid：{err}"),
+                source: Some(Box::new(err)),
+            })?;
+            self.ensure_chunk(&chunk_oid, temp.path(), chunk_len).await?;
+            chunks.push(ManifestChunk { oid: chunk_oid, size: chunk_len });
+            remaining -= chunk_len;
+        }
+        // 源文件在 metadata 之后变长时，清单只覆盖旧大小且与 oid 不符；多读一字节
+        // 把这种竞态变成明确错误，而不是提交一个必然校验失败的对象。
+        let mut extra = [0_u8; 1];
+        let extra_read =
+            source.read(&mut extra).await.map_err(|err| StoreError::io(local_source, err))?;
+        if extra_read != 0 {
+            return Err(StoreError::io(
+                local_source,
+                std::io::Error::other("本地源文件在分片读取期间变长"),
+            ));
+        }
+        drop(source);
+
+        let manifest = Manifest::new(oid, size, self.chunk_size_bytes, chunks).map_err(|err| {
+            StoreError::Backend {
+                message: format!("构造清单失败：{err}"),
+                source: Some(Box::new(err)),
+            }
+        })?;
+        self.commit_manifest(oid, &manifest).await
+    }
+
+    /// 确保一片分片已在最终路径。
+    ///
+    /// 同内容分片（同 `chunk_oid`）已存在且大小一致时直接复用；不同逻辑对象的并发
+    /// 上传靠分片锁串行化共享的 `tmp/chunks/<chunk_oid>`。
+    async fn ensure_chunk(
+        &self,
+        chunk_oid: &Oid,
+        local_chunk: &Path,
+        chunk_len: u64,
+    ) -> Result<(), StoreError> {
+        let lock = self.chunk_lock(chunk_oid).await;
+        let _guard = lock.lock().await;
+
+        let remote_chunk = self.remote_chunk(chunk_oid);
+        match self.blob.stat(&remote_chunk).await.map_err(map_blob_error)? {
+            Some(existing) if existing == chunk_len => {
+                tracing::debug!(chunk = %chunk_oid, size = chunk_len, "分片已存在且大小一致，复用");
+                return Ok(());
+            },
+            Some(existing) => {
+                // 路径由内容哈希唯一确定，同名但大小不符说明旧分片已损坏；删掉后按
+                // 正确内容重传，让引用它的清单都能恢复可读。
+                tracing::warn!(
+                    chunk = %chunk_oid,
+                    expected = chunk_len,
+                    actual = existing,
+                    "已有分片大小不符，删除后重传"
+                );
+                match self.blob.delete(&remote_chunk).await {
+                    Ok(()) | Err(BlobError::NotFound { .. }) => {},
+                    Err(err) => return Err(map_blob_error(err)),
+                }
+            },
+            None => {},
         }
 
+        let tmp = self.remote_tmp_chunk(chunk_oid);
+        self.remove_remote_quietly(&tmp, "上传前清理分片中转文件").await;
+        let dir = self.remote_chunk_dir(chunk_oid);
+        let outcome = async {
+            self.blob.put_file(&tmp, local_chunk).await.map_err(map_blob_error)?;
+            self.blob.mkdir_all(&dir).await.map_err(map_blob_error)?;
+            match self.blob.move_file(&tmp, &remote_chunk, Overwrite::Forbid).await {
+                Ok(()) => {},
+                Err(err @ BlobError::AlreadyExists { .. }) => {
+                    let existing =
+                        self.blob.stat(&remote_chunk).await.map_err(map_blob_error)?;
+                    if existing == Some(chunk_len) {
+                        tracing::debug!(chunk = %chunk_oid, error = %err, "分片 move 目标已存在，按幂等上传处理");
+                        self.remove_remote_quietly(&tmp, "分片 move 冲突后清理中转文件").await;
+                        return Ok(());
+                    }
+                    return Err(StoreError::Backend {
+                        message: format!(
+                            "分片 {chunk_oid} move 冲突但目标大小不符：{existing:?}"
+                        ),
+                        source: None,
+                    });
+                },
+                Err(err) => return Err(map_blob_error(err)),
+            }
+            let existing = self.blob.stat(&remote_chunk).await.map_err(map_blob_error)?;
+            if existing != Some(chunk_len) {
+                return Err(StoreError::Backend {
+                    message: format!(
+                        "分片 {chunk_oid} 上传后回读大小不符：期望 {chunk_len}，实际 {existing:?}"
+                    ),
+                    source: None,
+                });
+            }
+            Ok(())
+        }
+        .await;
+        if outcome.is_err() {
+            self.remove_remote_quietly(&tmp, "分片上传失败后清理中转文件").await;
+        }
+        outcome
+    }
+
+    /// 把清单写到 `tmp/manifests/<oid>` 再 `move` 到最终路径；成功是对象提交点。
+    async fn commit_manifest(&self, oid: &Oid, manifest: &Manifest) -> Result<(), StoreError> {
+        let bytes = manifest.to_bytes().map_err(|err| StoreError::Backend {
+            message: format!("序列化清单失败：{err}"),
+            source: Some(Box::new(err)),
+        })?;
+        if bytes.len() > MAX_MANIFEST_BYTES {
+            // 超过读取上限的清单写出去就再也读不回来，必须在提交前拦住。
+            return Err(StoreError::Backend {
+                message: format!("清单大小 {} 超过上限 {MAX_MANIFEST_BYTES} 字节", bytes.len()),
+                source: None,
+            });
+        }
+        let temp = LocalTempFile::new("manifest-upload");
+        tokio::fs::write(temp.path(), &bytes)
+            .await
+            .map_err(|err| StoreError::io(temp.path(), err))?;
+
+        let tmp_dir = self.remote_tmp_manifests_dir();
+        self.blob.mkdir_all(&tmp_dir).await.map_err(map_blob_error)?;
+        let tmp = self.remote_tmp_manifest(oid);
+        let remote = self.remote_manifest(oid);
+        let dir = self.remote_manifest_dir(oid);
+        self.remove_remote_quietly(&tmp, "上传前清理清单中转文件").await;
+
+        let outcome = async {
+            self.blob.put_file(&tmp, temp.path()).await.map_err(map_blob_error)?;
+            self.blob.mkdir_all(&dir).await.map_err(map_blob_error)?;
+            match self.blob.move_file(&tmp, &remote, Overwrite::Forbid).await {
+                Ok(()) => {},
+                Err(err @ BlobError::AlreadyExists { .. }) => {
+                    // 另一个写入者已提交同 oid 清单：必须读回校验通过才算幂等成功。
+                    match self.load_manifest(oid).await? {
+                        Some(_) => {
+                            tracing::debug!(manifest = %remote, error = %err, "清单 move 目标已存在，按幂等提交处理");
+                            self.remove_remote_quietly(&tmp, "清单 move 冲突后清理中转文件").await;
+                            return Ok(());
+                        },
+                        None => {
+                            return Err(StoreError::Backend {
+                                message: format!("清单 move 冲突但回读 {remote} 不存在"),
+                                source: None,
+                            });
+                        },
+                    }
+                },
+                Err(err) => return Err(map_blob_error(err)),
+            }
+            match self.load_manifest(oid).await? {
+                Some(_) => Ok(()),
+                None => Err(StoreError::Backend {
+                    message: format!("清单上传后回读 {remote} 不存在"),
+                    source: None,
+                }),
+            }
+        }
+        .await;
+        if outcome.is_err() {
+            self.remove_remote_quietly(&tmp, "清单上传失败后清理中转文件").await;
+        }
+        outcome
+    }
+
+    async fn fetch_inner(&self, oid: &Oid, dest: &Path) -> Result<(), StoreError> {
+        if let Some(manifest) = self.load_manifest(oid).await? {
+            // 在 fetch 的 span 上补逻辑对象总大小，便于核对「下载了多少字节」。
+            Span::current().record("bytes", manifest.size);
+            return self.fetch_chunked(oid, &manifest, dest).await;
+        }
+        let remote = self.remote_object(oid);
+        let Some(size) = self.blob.stat(&remote).await.map_err(map_blob_error)? else {
+            return Err(StoreError::NotFound { oid: oid.clone() });
+        };
+        Span::current().record("bytes", size);
+        self.fetch_direct(oid, size, dest).await
+    }
+
+    /// 直接对象下载：原逻辑不变（后端下载后整对象 sha256 复核）。
+    async fn fetch_direct(&self, oid: &Oid, size: u64, dest: &Path) -> Result<(), StoreError> {
+        ensure_parent_dir(dest).await?;
         let remote = self.remote_object(oid);
         let outcome = async {
-            match self.blob.get_file(&remote, dest, meta.size).await {
+            match self.blob.get_file(&remote, dest, size).await {
                 Ok(()) => {},
                 // 探测与下载之间对象被删：按对象不存在返回，而不是伪装成后端故障。
                 Err(BlobError::NotFound { .. }) => {
@@ -201,10 +611,108 @@ impl<B: BlobStore> CasStore<B> {
         outcome
     }
 
+    /// 分片对象下载：逐片下载到本地临时文件、校验分片 sha256、按顺序拼接到 dest，
+    /// 最后校验总大小与整对象 sha256。
+    ///
+    /// 清单存在时缺失/损坏分片是对象损坏，返回错误而不是 NotFound。
+    async fn fetch_chunked(
+        &self,
+        oid: &Oid,
+        manifest: &Manifest,
+        dest: &Path,
+    ) -> Result<(), StoreError> {
+        ensure_parent_dir(dest).await?;
+        let outcome = async {
+            let mut dest_file =
+                tokio::fs::File::create(dest).await.map_err(|err| StoreError::io(dest, err))?;
+            let mut buffer = vec![0_u8; HASH_BUFFER_BYTES];
+            for chunk in &manifest.chunks {
+                let temp = LocalTempFile::new("chunk-download");
+                let remote = self.remote_chunk(&chunk.oid);
+                match self.blob.get_file(&remote, temp.path(), chunk.size).await {
+                    Ok(()) => {},
+                    Err(BlobError::NotFound { .. }) => {
+                        return Err(corrupt_object(
+                            oid,
+                            format!("清单引用的分片 {} 不存在", chunk.oid),
+                        ));
+                    },
+                    Err(err) => return Err(map_blob_error(err)),
+                }
+                let actual_size = tokio::fs::metadata(temp.path())
+                    .await
+                    .map_err(|err| StoreError::io(temp.path(), err))?
+                    .len();
+                if actual_size != chunk.size {
+                    return Err(corrupt_object(
+                        oid,
+                        format!(
+                            "分片 {} 大小不符：期望 {}，实际 {actual_size}",
+                            chunk.oid, chunk.size
+                        ),
+                    ));
+                }
+                let digest =
+                    hash_file(temp.path()).await.map_err(|err| StoreError::io(temp.path(), err))?;
+                if digest != chunk.oid.as_str() {
+                    return Err(StoreError::hash_mismatch(&chunk.oid, &digest));
+                }
+                let mut chunk_file = tokio::fs::File::open(temp.path())
+                    .await
+                    .map_err(|err| StoreError::io(temp.path(), err))?;
+                loop {
+                    let read = chunk_file
+                        .read(&mut buffer)
+                        .await
+                        .map_err(|err| StoreError::io(temp.path(), err))?;
+                    if read == 0 {
+                        break;
+                    }
+                    dest_file
+                        .write_all(&buffer[..read])
+                        .await
+                        .map_err(|err| StoreError::io(dest, err))?;
+                }
+                drop(chunk_file);
+            }
+            dest_file.flush().await.map_err(|err| StoreError::io(dest, err))?;
+            drop(dest_file);
+            let actual_size =
+                tokio::fs::metadata(dest).await.map_err(|err| StoreError::io(dest, err))?.len();
+            if actual_size != manifest.size {
+                return Err(corrupt_object(
+                    oid,
+                    format!("拼接后大小 {actual_size} 与清单 {} 不符", manifest.size),
+                ));
+            }
+            let digest = hash_file(dest).await.map_err(|err| StoreError::io(dest, err))?;
+            if digest != oid.as_str() {
+                return Err(StoreError::hash_mismatch(oid, &digest));
+            }
+            Ok(())
+        }
+        .await;
+        if outcome.is_err() {
+            remove_file_quietly(dest).await;
+        }
+        outcome
+    }
+
     async fn delete_inner(&self, oid: &Oid) -> Result<(), StoreError> {
-        let remote = self.remote_object(oid);
+        let manifest = self.remote_manifest(oid);
+        let direct = self.remote_object(oid);
+        // 清单优先只是读取语义，删除要让逻辑对象彻底消失：清单与直接对象都尝试删，
+        // 否则残留的直接对象会在清单被删后「复活」。分片是共享内容，不在这里删除。
+        let manifest_result = self.delete_remote_file(&manifest).await;
+        let direct_result = self.delete_remote_file(&direct).await;
+        manifest_result?;
+        direct_result
+    }
+
+    /// 删除单个远端文件；不存在视为成功。
+    async fn delete_remote_file(&self, remote: &str) -> Result<(), StoreError> {
         // 契约要求后端把「本来就不存在」折成成功；这里再兜一层，避免实现疏漏变成 502。
-        match self.blob.delete(&remote).await {
+        match self.blob.delete(remote).await {
             Ok(()) | Err(BlobError::NotFound { .. }) => Ok(()),
             Err(err) => Err(map_blob_error(err)),
         }
@@ -235,13 +743,14 @@ impl<B: BlobStore> ObjectStore for CasStore<B> {
             span.record("oid", oid.as_str());
             let _timer = DurationTimer::new(span.clone());
             // 先 stat 拿 bytes 字段；顺带让「本地源不存在」立刻报错，不必等一次后端往返。
-            match tokio::fs::metadata(local_source).await {
+            let size = match tokio::fs::metadata(local_source).await {
                 Ok(meta) => {
                     span.record("bytes", meta.len());
+                    meta.len()
                 },
                 Err(err) => return Err(StoreError::io(local_source, err)),
-            }
-            self.put_inner(oid, local_source).instrument(span).await
+            };
+            self.put_inner(oid, local_source, size).instrument(span).await
         })
     }
 
@@ -312,6 +821,78 @@ async fn remove_file_quietly(path: &Path) {
     }
 }
 
+/// 确保下载目标 `dest` 的父目录存在。
+async fn ensure_parent_dir(dest: &Path) -> Result<(), StoreError> {
+    if let Some(parent) = dest.parent().filter(|parent| !parent.as_os_str().is_empty()) {
+        tokio::fs::create_dir_all(parent).await.map_err(|err| StoreError::io(parent, err))?;
+    }
+    Ok(())
+}
+
+/// 对象已提交但分片/清单数据损坏或缺失时的统一错误；不能伪装成 NotFound。
+fn corrupt_object(oid: &Oid, reason: impl Into<String>) -> StoreError {
+    StoreError::Backend {
+        message: format!("对象 {oid} 的分片数据损坏：{}", reason.into()),
+        source: None,
+    }
+}
+
+/// 打开本地文件并最多读取 `max_bytes + 1` 字节，超过上限返回 IO 错误。
+async fn read_limited(path: &Path, max_bytes: usize) -> std::io::Result<Vec<u8>> {
+    let file = tokio::fs::File::open(path).await?;
+    let limit = u64::try_from(max_bytes).unwrap_or(u64::MAX).saturating_add(1);
+    let mut limited = file.take(limit);
+    let mut bytes = Vec::new();
+    limited.read_to_end(&mut bytes).await?;
+    if bytes.len() > max_bytes {
+        return Err(std::io::Error::other(format!("文件超过 {max_bytes} 字节上限")));
+    }
+    Ok(bytes)
+}
+
+/// 进程内自增序号，保证并发 put/fetch 的本地临时文件名互不碰撞。
+static TEMP_FILE_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// 本地临时文件守卫：离开作用域时删除，覆盖成功、失败与 future 取消三条路径。
+///
+/// 只承载单个分片或清单这类有界大小的中转文件（生产 systemd unit 有 `PrivateTmp`）。
+/// 与 `http::transfer` 的 `TempPath` 一样用同步 unlink：Drop 不能 await，且一次
+/// unlink 与内存分配同量级。
+struct LocalTempFile {
+    path: PathBuf,
+}
+
+impl LocalTempFile {
+    /// 在系统临时目录下规划一个进程内唯一路径；文件可以尚未创建。
+    fn new(tag: &str) -> Self {
+        let seq = TEMP_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir()
+            .join(format!("netdisk-lfs-store-{}-{seq}-{tag}.part", std::process::id()));
+        Self { path }
+    }
+
+    /// 本地临时文件路径。
+    fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for LocalTempFile {
+    fn drop(&mut self) {
+        match std::fs::remove_file(&self.path) {
+            Ok(()) => {},
+            Err(err) if err.kind() == ErrorKind::NotFound => {},
+            Err(err) => {
+                tracing::warn!(
+                    path = %self.path.display(),
+                    error = %err,
+                    "清理本地存储临时文件失败"
+                );
+            },
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;
@@ -321,7 +902,8 @@ mod tests {
 
     use super::CasStore;
     use crate::store::{
-        BlobError, BlobFuture, BlobStore, ObjectStore, Oid, Overwrite, StoreError, hash_file,
+        BlobError, BlobFuture, BlobStore, ChunkSizeError, DEFAULT_CHUNK_SIZE_BYTES, ObjectStore,
+        Oid, Overwrite, Sha256Writer, StoreError, hash_file,
     };
     use crate::test_support::TempDir;
 
@@ -364,6 +946,22 @@ mod tests {
 
         fn set_move_conflict(&self, conflict: MoveConflict) {
             *self.inner.move_conflict.lock().expect("锁冲突注入") = conflict;
+        }
+
+        fn insert_file(&self, path: &str, contents: &[u8]) {
+            self.inner
+                .files
+                .lock()
+                .expect("锁内存文件表")
+                .insert(path.to_owned(), contents.to_vec());
+        }
+
+        fn remove_file(&self, path: &str) -> Option<Vec<u8>> {
+            self.inner.files.lock().expect("锁内存文件表").remove(path)
+        }
+
+        fn clear_calls(&self) {
+            self.inner.calls.lock().expect("锁调用记录").clear();
         }
     }
 
@@ -465,10 +1063,34 @@ mod tests {
 
     /// 写一个内容寻址夹具并返回 `(oid, 路径)`。
     async fn fixture(dir: &TempDir, contents: &[u8]) -> (Oid, PathBuf) {
-        let path = dir.path().join("source.bin");
+        fixture_named(dir, "source.bin", contents).await
+    }
+
+    /// 与 [`fixture`] 相同，但允许指定文件名以同时保存多个夹具。
+    async fn fixture_named(dir: &TempDir, name: &str, contents: &[u8]) -> (Oid, PathBuf) {
+        let path = dir.path().join(name);
         tokio::fs::write(&path, contents).await.expect("写入夹具");
         let digest = hash_file(&path).await.expect("计算夹具哈希");
         (Oid::parse(&digest).expect("合法 oid"), path)
+    }
+
+    /// 计算一段字节的 sha256 作为分片 oid。
+    fn chunk_oid(contents: &[u8]) -> Oid {
+        let mut writer = Sha256Writer::new();
+        writer.update(contents);
+        Oid::parse(&writer.finish()).expect("合法分片 oid")
+    }
+
+    /// 造出长度与内容都可复现的测试数据。
+    fn patterned(len: usize, seed: u8) -> Vec<u8> {
+        (0..len).map(|index| seed.wrapping_add((index % 251) as u8)).collect()
+    }
+
+    /// 用指定分片阈值构造 `CasStore`。
+    fn store_with_chunk_size(blob: MemoryBlob, chunk_size: u64) -> CasStore<MemoryBlob> {
+        CasStore::new(blob, "/apps/bdpan/lfs", "/apps/bdpan/lfs/tmp")
+            .with_chunk_size(chunk_size)
+            .expect("合法 chunk 大小")
     }
 
     #[test]
@@ -478,7 +1100,13 @@ mod tests {
 
         assert_eq!(store.remote_object(&oid), format!("/apps/bdpan/lfs/objects/aa/bb/{oid}"));
         assert_eq!(store.remote_object_dir(&oid), "/apps/bdpan/lfs/objects/aa/bb");
+        assert_eq!(store.remote_manifest(&oid), format!("/apps/bdpan/lfs/manifests/aa/bb/{oid}"));
+        assert_eq!(store.remote_manifest_dir(&oid), "/apps/bdpan/lfs/manifests/aa/bb");
+        assert_eq!(store.remote_chunk(&oid), format!("/apps/bdpan/lfs/chunks/aa/bb/{oid}"));
+        assert_eq!(store.remote_chunk_dir(&oid), "/apps/bdpan/lfs/chunks/aa/bb");
         assert_eq!(store.remote_tmp(&oid), format!("/apps/bdpan/lfs/tmp/{oid}"));
+        assert_eq!(store.remote_tmp_chunk(&oid), format!("/apps/bdpan/lfs/tmp/chunks/{oid}"));
+        assert_eq!(store.remote_tmp_manifest(&oid), format!("/apps/bdpan/lfs/tmp/manifests/{oid}"));
     }
 
     #[tokio::test]
@@ -582,5 +1210,365 @@ mod tests {
         let err = store.quota().await.expect_err("默认配额能力应报未实现");
 
         assert!(matches!(err, StoreError::Unimplemented { .. }), "实际错误：{err}");
+    }
+
+    #[test]
+    fn given_chunk_size_zero_when_with_chunk_size_then_rejected_and_default_is_2gib() {
+        let store = CasStore::<()>::new((), "/apps/bdpan/lfs", "/apps/bdpan/lfs/tmp");
+
+        assert_eq!(DEFAULT_CHUNK_SIZE_BYTES, 2 * 1024 * 1024 * 1024);
+        assert_eq!(store.chunk_size_bytes(), DEFAULT_CHUNK_SIZE_BYTES);
+        assert_eq!(store.with_chunk_size(0).expect_err("0 应被拒绝"), ChunkSizeError);
+        let custom = CasStore::<()>::new((), "/apps/bdpan/lfs", "/apps/bdpan/lfs/tmp")
+            .with_chunk_size(4096)
+            .expect("非零 chunk 大小");
+        assert_eq!(custom.chunk_size_bytes(), 4096);
+    }
+
+    #[tokio::test]
+    async fn given_sizes_around_threshold_when_put_then_layout_switches_at_threshold() {
+        const CHUNK: u64 = 4096;
+        let dir = TempDir::new("netdisk-lfs-cas-threshold");
+        let blob = MemoryBlob::default();
+        let store = store_with_chunk_size(blob.clone(), CHUNK);
+        let cases: [(&str, usize, bool); 4] = [
+            ("empty.bin", 0, false),
+            ("small.bin", 100, false),
+            ("equal.bin", CHUNK as usize, false),
+            ("over.bin", CHUNK as usize + 1, true),
+        ];
+
+        for (name, len, expect_chunked) in cases {
+            let contents = patterned(len, 7);
+            let (oid, source) = fixture_named(&dir, name, &contents).await;
+            store.put(&oid, &source).await.expect("上传对象");
+
+            assert_eq!(
+                blob.file(&store.remote_object(&oid)).is_some(),
+                !expect_chunked,
+                "{name} 的直接对象布局与阈值判定不符"
+            );
+            assert_eq!(
+                blob.file(&store.remote_manifest(&oid)).is_some(),
+                expect_chunked,
+                "{name} 的清单布局与阈值判定不符"
+            );
+            assert_eq!(
+                store.exists(&oid).await.expect("探测").map(|meta| meta.size),
+                Some(len as u64)
+            );
+            let dest = dir.path().join(format!("{name}.out"));
+            store.fetch(&oid, &dest).await.expect("下载对象");
+            assert_eq!(tokio::fs::read(&dest).await.expect("读取下载结果"), contents);
+        }
+    }
+
+    #[tokio::test]
+    async fn given_multichunk_object_when_put_then_manifest_and_fetch_roundtrip() {
+        const CHUNK: usize = 4096;
+        let dir = TempDir::new("netdisk-lfs-cas-multichunk");
+        let blob = MemoryBlob::default();
+        let store = store_with_chunk_size(blob.clone(), CHUNK as u64);
+        let data = patterned(CHUNK * 3 + 100, 11);
+        let (oid, source) = fixture(&dir, &data).await;
+
+        store.put(&oid, &source).await.expect("上传分片对象");
+
+        assert_eq!(blob.file(&store.remote_object(&oid)), None, "分片对象不应有直接副本");
+        let manifest_bytes = blob.file(&store.remote_manifest(&oid)).expect("应有清单");
+        let manifest: serde_json::Value =
+            serde_json::from_slice(&manifest_bytes).expect("清单 JSON");
+        assert_eq!(manifest["version"], 1);
+        assert_eq!(manifest["oid"], oid.as_str());
+        assert_eq!(manifest["size"], data.len() as u64);
+        assert_eq!(manifest["chunk_size"], CHUNK as u64);
+        let chunks = manifest["chunks"].as_array().expect("chunks 数组");
+        let expected_slices: Vec<&[u8]> = data.chunks(CHUNK).collect();
+        let expected: Vec<(Oid, &[u8])> =
+            expected_slices.iter().map(|piece| (chunk_oid(piece), *piece)).collect();
+        assert_eq!(chunks.len(), expected.len());
+        for (index, chunk) in chunks.iter().enumerate() {
+            let (expected_oid, piece) = &expected[index];
+            assert_eq!(chunk["oid"], expected_oid.as_str());
+            assert_eq!(chunk["size"], piece.len() as u64);
+            assert_eq!(blob.file(&store.remote_chunk(expected_oid)), Some((*piece).to_vec()));
+        }
+        assert_eq!(
+            store.exists(&oid).await.expect("探测").map(|meta| meta.size),
+            Some(data.len() as u64)
+        );
+        let dest = dir.path().join("out.bin");
+        store.fetch(&oid, &dest).await.expect("下载分片对象");
+        assert_eq!(tokio::fs::read(&dest).await.expect("读取下载结果"), data);
+    }
+
+    #[tokio::test]
+    async fn given_repeated_chunk_content_when_put_then_physical_chunk_uploaded_once() {
+        const CHUNK: usize = 4096;
+        let dir = TempDir::new("netdisk-lfs-cas-reuse");
+        let blob = MemoryBlob::default();
+        let store = store_with_chunk_size(blob.clone(), CHUNK as u64);
+        let repeated = patterned(CHUNK, 21);
+        let tail = patterned(123, 99);
+        let mut data = Vec::new();
+        data.extend_from_slice(&repeated);
+        data.extend_from_slice(&repeated);
+        data.extend_from_slice(&tail);
+        let (oid, source) = fixture(&dir, &data).await;
+
+        store.put(&oid, &source).await.expect("上传分片对象");
+
+        let repeated_oid = chunk_oid(&repeated);
+        let expected_call = format!("put_file {}", store.remote_tmp_chunk(&repeated_oid));
+        let uploads = blob.calls().iter().filter(|call| call.as_str() == expected_call).count();
+        assert_eq!(uploads, 1, "同内容分片只应上传一次：{:?}", blob.calls());
+        let manifest: serde_json::Value =
+            serde_json::from_slice(&blob.file(&store.remote_manifest(&oid)).expect("应有清单"))
+                .expect("清单 JSON");
+        let chunks = manifest["chunks"].as_array().expect("chunks 数组");
+        assert_eq!(chunks[0]["oid"], chunks[1]["oid"]);
+        assert_eq!(chunks[0]["oid"], repeated_oid.as_str());
+    }
+
+    #[tokio::test]
+    async fn given_shared_chunk_from_other_object_when_put_then_only_missing_chunks_uploaded() {
+        const CHUNK: usize = 4096;
+        let dir = TempDir::new("netdisk-lfs-cas-partial");
+        let blob = MemoryBlob::default();
+        let store = store_with_chunk_size(blob.clone(), CHUNK as u64);
+        let first = patterned(CHUNK, 31);
+        let second = patterned(CHUNK, 32);
+        let third = patterned(CHUNK, 33);
+        let mut first_data = first.clone();
+        first_data.extend_from_slice(&second);
+        let mut second_data = first.clone();
+        second_data.extend_from_slice(&third);
+        let (first_oid, first_source) = fixture_named(&dir, "first.bin", &first_data).await;
+        let (second_oid, second_source) = fixture_named(&dir, "second.bin", &second_data).await;
+
+        store.put(&first_oid, &first_source).await.expect("上传第一个对象");
+        blob.clear_calls();
+        store.put(&second_oid, &second_source).await.expect("上传第二个对象");
+
+        let shared_call = format!("put_file {}", store.remote_tmp_chunk(&chunk_oid(&first)));
+        assert_eq!(
+            blob.calls().iter().filter(|call| call.as_str() == shared_call).count(),
+            0,
+            "已存在的共享分片不应重复上传：{:?}",
+            blob.calls()
+        );
+        let missing_call = format!("put_file {}", store.remote_tmp_chunk(&chunk_oid(&third)));
+        assert_eq!(
+            blob.calls().iter().filter(|call| call.as_str() == missing_call).count(),
+            1,
+            "缺失分片应上传一次：{:?}",
+            blob.calls()
+        );
+        let first_dest = dir.path().join("first.out");
+        store.fetch(&first_oid, &first_dest).await.expect("共享分片未被破坏时仍可读");
+        assert_eq!(tokio::fs::read(&first_dest).await.expect("读取下载结果"), first_data);
+    }
+
+    #[tokio::test]
+    async fn given_manifest_exists_when_put_again_then_idempotent_without_reupload() {
+        const CHUNK: usize = 4096;
+        let dir = TempDir::new("netdisk-lfs-cas-idempotent-chunked");
+        let blob = MemoryBlob::default();
+        let store = store_with_chunk_size(blob.clone(), CHUNK as u64);
+        let data = patterned(CHUNK * 2 + 10, 101);
+        let (oid, source) = fixture(&dir, &data).await;
+        store.put(&oid, &source).await.expect("首次上传");
+        blob.clear_calls();
+
+        store.put(&oid, &source).await.expect("重复上传应幂等成功");
+
+        assert!(
+            blob.calls().iter().all(|call| !call.starts_with("put_file")),
+            "幂等上传不应再上传分片：{:?}",
+            blob.calls()
+        );
+        assert!(
+            blob.calls().iter().all(|call| !call.starts_with("move_file")),
+            "幂等上传不应再 move 文件：{:?}",
+            blob.calls()
+        );
+    }
+
+    #[tokio::test]
+    async fn given_manifest_removed_when_exists_and_fetch_then_direct_fallback_or_not_found() {
+        const CHUNK: usize = 4096;
+        let dir = TempDir::new("netdisk-lfs-cas-missing-manifest");
+        let blob = MemoryBlob::default();
+        let store = store_with_chunk_size(blob.clone(), CHUNK as u64);
+        let data = patterned(CHUNK * 2, 41);
+        let (oid, source) = fixture(&dir, &data).await;
+        store.put(&oid, &source).await.expect("上传分片对象");
+        assert!(blob.remove_file(&store.remote_manifest(&oid)).is_some());
+
+        assert_eq!(store.exists(&oid).await.expect("探测"), None);
+        let dest = dir.path().join("out.bin");
+        let err = store.fetch(&oid, &dest).await.expect_err("无清单且无直接对象应 NotFound");
+        assert!(matches!(err, StoreError::NotFound { .. }), "实际错误：{err}");
+        assert!(!dest.exists());
+        assert!(
+            blob.file(&store.remote_chunk(&chunk_oid(&data[..CHUNK]))).is_some(),
+            "清单缺失不自动删除共享分片"
+        );
+
+        // 无清单时按现有直接对象布局读取。
+        blob.insert_file(&store.remote_object(&oid), &data);
+        assert_eq!(
+            store.exists(&oid).await.expect("探测直接对象").map(|meta| meta.size),
+            Some(data.len() as u64)
+        );
+        store.fetch(&oid, &dest).await.expect("无清单应走直接对象");
+        assert_eq!(tokio::fs::read(&dest).await.expect("读取下载结果"), data);
+    }
+
+    #[tokio::test]
+    async fn given_corrupt_manifest_with_direct_object_when_exists_or_fetch_then_error() {
+        const CHUNK: usize = 4096;
+        let dir = TempDir::new("netdisk-lfs-cas-corrupt-manifest");
+        let blob = MemoryBlob::default();
+        let store = store_with_chunk_size(blob.clone(), CHUNK as u64);
+        let data = patterned(CHUNK * 2 + 5, 51);
+        let (oid, source) = fixture(&dir, &data).await;
+        store.put(&oid, &source).await.expect("上传分片对象");
+        // 即使存在内容正确的直接对象，损坏清单也必须报错而不是退回它。
+        blob.insert_file(&store.remote_object(&oid), &data);
+        blob.insert_file(&store.remote_manifest(&oid), b"{not valid json");
+
+        let err = store.exists(&oid).await.expect_err("损坏清单应报错而不是当作不存在");
+        assert!(matches!(err, StoreError::Backend { .. }), "实际错误：{err}");
+        let dest = dir.path().join("out.bin");
+        let err = store.fetch(&oid, &dest).await.expect_err("损坏清单应报错");
+        assert!(matches!(err, StoreError::Backend { .. }), "实际错误：{err}");
+        assert!(!dest.exists());
+    }
+
+    #[tokio::test]
+    async fn given_chunk_missing_when_fetch_then_error_not_not_found_and_dest_removed() {
+        const CHUNK: usize = 4096;
+        let dir = TempDir::new("netdisk-lfs-cas-missing-chunk");
+        let blob = MemoryBlob::default();
+        let store = store_with_chunk_size(blob.clone(), CHUNK as u64);
+        let data = patterned(CHUNK * 2 + 7, 61);
+        let (oid, source) = fixture(&dir, &data).await;
+        store.put(&oid, &source).await.expect("上传分片对象");
+        let missing_chunk = chunk_oid(&data[..CHUNK]);
+        assert!(blob.remove_file(&store.remote_chunk(&missing_chunk)).is_some());
+
+        assert_eq!(
+            store.exists(&oid).await.expect("存在性只取决于清单").map(|meta| meta.size),
+            Some(data.len() as u64)
+        );
+        let dest = dir.path().join("out.bin");
+        let err = store.fetch(&oid, &dest).await.expect_err("缺失分片应报错");
+        assert!(matches!(err, StoreError::Backend { .. }), "缺失分片不应伪装成 NotFound：{err}");
+        assert!(!dest.exists());
+    }
+
+    #[tokio::test]
+    async fn given_corrupt_chunk_when_fetch_then_hash_mismatch_and_dest_removed() {
+        const CHUNK: usize = 4096;
+        let dir = TempDir::new("netdisk-lfs-cas-corrupt-chunk");
+        let blob = MemoryBlob::default();
+        let store = store_with_chunk_size(blob.clone(), CHUNK as u64);
+        let data = patterned(CHUNK * 2 + 9, 71);
+        let (oid, source) = fixture(&dir, &data).await;
+        store.put(&oid, &source).await.expect("上传分片对象");
+        let corrupted_oid = chunk_oid(&data[..CHUNK]);
+        let mut corrupted = data[..CHUNK].to_vec();
+        corrupted[0] ^= 0xff;
+        blob.insert_file(&store.remote_chunk(&corrupted_oid), &corrupted);
+
+        let dest = dir.path().join("out.bin");
+        let err = store.fetch(&oid, &dest).await.expect_err("损坏分片应报哈希不符");
+
+        assert!(
+            matches!(&err, StoreError::HashMismatch { oid, .. } if oid == &corrupted_oid),
+            "实际错误：{err}"
+        );
+        assert!(!dest.exists());
+
+        // 分片被截断（大小不符）同样必须报错，而不是按内容截短后继续拼接。
+        blob.insert_file(&store.remote_chunk(&corrupted_oid), &corrupted[..corrupted.len() - 1]);
+        let err = store.fetch(&oid, &dest).await.expect_err("截断分片应报错");
+        assert!(matches!(err, StoreError::Backend { .. }), "实际错误：{err}");
+        assert!(!dest.exists());
+    }
+
+    #[tokio::test]
+    async fn given_concatenated_chunks_not_matching_oid_when_fetch_then_hash_mismatch() {
+        const CHUNK: usize = 4096;
+        let dir = TempDir::new("netdisk-lfs-cas-object-hash");
+        let blob = MemoryBlob::default();
+        let store = store_with_chunk_size(blob.clone(), CHUNK as u64);
+        let first = patterned(CHUNK, 81);
+        let second = patterned(CHUNK, 82);
+        let first_oid = chunk_oid(&first);
+        let second_oid = chunk_oid(&second);
+        blob.insert_file(&store.remote_chunk(&first_oid), &first);
+        blob.insert_file(&store.remote_chunk(&second_oid), &second);
+        // 全 f 的 oid 必然不是两片拼接内容的哈希；清单结构合法、每片哈希也合法，
+        // 只有最后一步整对象 hash 复核能拦住它。
+        let wrong_oid = Oid::parse(&"f".repeat(64)).expect("合法 oid");
+        let manifest = serde_json::json!({
+            "version": 1,
+            "oid": wrong_oid.as_str(),
+            "size": (first.len() + second.len()) as u64,
+            "chunk_size": CHUNK as u64,
+            "chunks": [
+                {"oid": first_oid.as_str(), "size": CHUNK as u64},
+                {"oid": second_oid.as_str(), "size": CHUNK as u64},
+            ],
+        });
+        blob.insert_file(
+            &store.remote_manifest(&wrong_oid),
+            &serde_json::to_vec(&manifest).expect("序列化清单"),
+        );
+        let dest = dir.path().join("out.bin");
+
+        let err = store.fetch(&wrong_oid, &dest).await.expect_err("整对象哈希不符应报错");
+
+        assert!(
+            matches!(&err, StoreError::HashMismatch { oid, .. } if oid == &wrong_oid),
+            "实际错误：{err}"
+        );
+        assert!(!dest.exists());
+    }
+
+    #[tokio::test]
+    async fn given_direct_object_also_present_when_fetch_then_manifest_wins_and_delete_removes_both()
+     {
+        const CHUNK: usize = 4096;
+        let dir = TempDir::new("netdisk-lfs-cas-coexist");
+        let blob = MemoryBlob::default();
+        let store = store_with_chunk_size(blob.clone(), CHUNK as u64);
+        let data = patterned(CHUNK * 2 + 33, 91);
+        let (oid, source) = fixture(&dir, &data).await;
+        store.put(&oid, &source).await.expect("上传分片对象");
+        blob.insert_file(&store.remote_object(&oid), b"stale direct object");
+
+        assert_eq!(
+            store.exists(&oid).await.expect("探测").map(|meta| meta.size),
+            Some(data.len() as u64),
+            "并存时以清单为准"
+        );
+        let dest = dir.path().join("out.bin");
+        store.fetch(&oid, &dest).await.expect("应从清单读取而不是直接对象");
+        assert_eq!(tokio::fs::read(&dest).await.expect("读取下载结果"), data);
+
+        let chunk_paths: Vec<String> =
+            data.chunks(CHUNK).map(|piece| store.remote_chunk(&chunk_oid(piece))).collect();
+        store.delete(&oid).await.expect("删除对象");
+
+        assert_eq!(blob.file(&store.remote_manifest(&oid)), None, "应删除清单");
+        assert_eq!(blob.file(&store.remote_object(&oid)), None, "应删除并存的直接对象");
+        for path in &chunk_paths {
+            assert!(blob.file(path).is_some(), "共享分片不应自动删除：{path}");
+        }
+        assert_eq!(store.exists(&oid).await.expect("删除后探测"), None);
+        store.delete(&oid).await.expect("删除应幂等");
     }
 }

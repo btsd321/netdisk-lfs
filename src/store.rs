@@ -12,11 +12,12 @@ mod cas;
 mod error;
 mod fake;
 mod hash;
+mod manifest;
 mod oid;
 mod timer;
 
 pub use blob::{BlobError, BlobFuture, BlobStore, Overwrite};
-pub use cas::CasStore;
+pub use cas::{CasStore, ChunkSizeError};
 pub use error::StoreError;
 pub use fake::FakeStore;
 pub use hash::{HASH_BUFFER_BYTES, Sha256Writer, hash_file};
@@ -26,14 +27,41 @@ pub(crate) use timer::DurationTimer;
 /// 对象在存储后端中的目录名。
 pub const OBJECTS_DIR: &str = "objects";
 
+/// 分片对象清单在存储后端中的目录名。
+pub const MANIFESTS_DIR: &str = "manifests";
+
+/// 分片数据在存储后端中的目录名。
+pub const CHUNKS_DIR: &str = "chunks";
+
+/// 默认分片阈值（字节）：2 GiB。
+///
+/// 逻辑对象大小不超过该值时仍走直接对象布局；超过后按该大小切成固定分片。后续
+/// 配置层可以通过 [`CasStore::with_chunk_size`] 覆盖，测试也用它注入小分片。
+pub const DEFAULT_CHUNK_SIZE_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+
 /// 由 oid 推导对象相对路径：`objects/<aa>/<bb>/<oid>`。
 ///
 /// 这是本仓库唯一的分片路径实现——[`CasStore`]（远端）与 [`FakeStore`]（本地目录）
 /// 都必须调用它，避免两处各写一份后布局漂移。返回值一律用 `/` 分隔，可以直接拼在
 /// 后端的对象根（如 `/apps/bdpan/lfs`）后面。
 pub fn object_path(oid: &Oid) -> String {
+    fanout_path(OBJECTS_DIR, oid)
+}
+
+/// 由逻辑对象 oid 推导清单相对路径：`manifests/<aa>/<bb>/<oid>`。
+pub fn manifest_path(oid: &Oid) -> String {
+    fanout_path(MANIFESTS_DIR, oid)
+}
+
+/// 由分片 oid（分片内容的 sha256）推导分片相对路径：`chunks/<aa>/<bb>/<chunk_oid>`。
+pub fn chunk_path(chunk_oid: &Oid) -> String {
+    fanout_path(CHUNKS_DIR, chunk_oid)
+}
+
+/// 两级 fanout 路径；所有内容寻址路径共用同一套分片规则。
+fn fanout_path(dir: &str, oid: &Oid) -> String {
     let (first, second) = oid.shards();
-    format!("{OBJECTS_DIR}/{first}/{second}/{oid}")
+    format!("{dir}/{first}/{second}/{oid}")
 }
 
 /// 存储操作返回的 future。
@@ -116,7 +144,7 @@ pub trait ObjectStore: Send + Sync {
 
 #[cfg(test)]
 mod tests {
-    use super::{OBJECTS_DIR, object_path};
+    use super::{CHUNKS_DIR, MANIFESTS_DIR, OBJECTS_DIR, chunk_path, manifest_path, object_path};
     use crate::store::Oid;
 
     #[test]
@@ -133,5 +161,14 @@ mod tests {
 
         assert_eq!(object_path(&oid), object_path(&oid));
         assert_eq!(object_path(&oid), format!("{OBJECTS_DIR}/00/00/{oid}"));
+    }
+
+    #[test]
+    fn given_oid_when_manifest_and_chunk_paths_then_two_level_fanout() {
+        let raw = format!("{}{}", "aabbccdd", "0".repeat(56));
+        let oid = Oid::parse(&raw).expect("合法 oid");
+
+        assert_eq!(manifest_path(&oid), format!("{MANIFESTS_DIR}/aa/bb/{raw}"));
+        assert_eq!(chunk_path(&oid), format!("{CHUNKS_DIR}/aa/bb/{raw}"));
     }
 }
