@@ -22,11 +22,14 @@ pub use accounts::{
     AccountError, MAX_PASSWORD_CHARS, StatusCounts, User, UserStatus, UserStore, hash_password,
     validate_password, validate_username, verify_password,
 };
-pub use bdpan::{BdpanClient, BdpanClientConfig, BdpanError, BdpanStore, LsEntry, RetryPolicy};
+pub use bdpan::{
+    BdpanBlobStore, BdpanClient, BdpanClientConfig, BdpanError, BdpanStore, LsEntry, RetryPolicy,
+};
 pub use cache::{Cache, CachedFile, SweepReport, transient_dir};
 pub use config::{
-    AccountsConfig, AuthConfig, CacheConfig, Config, ConfigError, EnvSource, NETDISK_LFS_CONFIG,
-    RegistrationPolicy, Role, RuntimeEnv, ServerConfig, StorageConfig, UserConfig,
+    AccountsConfig, AuthConfig, BdpanConfig, CacheConfig, Config, ConfigError, EnvSource,
+    NETDISK_LFS_CONFIG, NETDISK_LFS_WEBDAV_PASSWORD, RegistrationPolicy, Role, RuntimeEnv,
+    ServerConfig, StorageBackend, StorageConfig, UserConfig, WebdavConfig,
 };
 pub use http::{
     ApiError, AppState, BackendKind, BackendState, BdpanProbe, PROBE_TIMEOUT, PROBE_TTL,
@@ -34,6 +37,11 @@ pub use http::{
 };
 pub use logging::init as init_logging;
 pub use store::{
-    FakeStore, ObjectMeta, ObjectStore, Oid, OidError, Quota, Sha256Writer, StoreError, hash_file,
-    object_path,
+    BlobError, BlobFuture, BlobStore, CasStore, ChunkSizeError, DEFAULT_CHUNK_SIZE_BYTES,
+    FakeStore, ObjectMeta, ObjectStore, Oid, OidError, Overwrite, Quota, Sha256Writer, StoreError,
+    hash_file, object_path,
+};
+pub use webdav::{
+    GetOutcome, Overwrite as WebdavOverwrite, RetryPolicy as WebdavRetryPolicy, WebdavBlobStore,
+    WebdavClient, WebdavClientConfig, WebdavError,
 };

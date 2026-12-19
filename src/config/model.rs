@@ -4,15 +4,18 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::time::Duration;
 
 use serde::Deserialize;
+
+use crate::webdav::WebdavClientConfig;
 
 /// 规范化后的完整配置。
 #[derive(Debug, Clone)]
 pub struct Config {
     /// `[server]`：监听地址与对外 URL。
     pub server: ServerConfig,
-    /// `[storage]`：网盘路径与 bdpan 参数。
+    /// `[storage]`：后端选择、对象上限、分片阈值与各后端参数。
     pub storage: StorageConfig,
     /// `[cache]`：本地读缓存。
     pub cache: CacheConfig,
@@ -35,19 +38,60 @@ pub struct ServerConfig {
     pub public_base: String,
 }
 
+/// 存储后端选择（`storage.backend`）。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum StorageBackend {
+    /// WebDAV 后端（默认）。
+    #[default]
+    Webdav,
+    /// 百度网盘 `bdpan` CLI 后端。
+    Bdpan,
+}
+
+impl StorageBackend {
+    /// 稳定字符串表示，与 serde 的 lowercase 输出一致。
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Webdav => "webdav",
+            Self::Bdpan => "bdpan",
+        }
+    }
+}
+
+impl fmt::Display for StorageBackend {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 /// `[storage]` 段。
 #[derive(Debug, Clone)]
 pub struct StorageConfig {
+    /// 选用的存储后端；缺省 `webdav`。
+    pub backend: StorageBackend,
+    /// 单对象上限（字节）；缺省 `0` 表示不限制（推荐——实际大小只受后端与本地磁盘约束）。
+    ///
+    /// 非 0 时超限在 batch 与 PUT 两处都直接拒绝（422）；大于分片阈值的对象仍会
+    /// 分片存储，单对象上限限制的是逻辑对象总大小。
+    pub max_object_bytes: u64,
+    /// 分片阈值（字节）：逻辑对象大小超过该值时进入分片布局；默认 2 GiB。
+    pub chunk_size_bytes: u64,
+    /// 活动后端为 `bdpan` 时解析出的 `[storage.bdpan]` 段；否则为 `None`。
+    pub bdpan: Option<BdpanConfig>,
+    /// 活动后端为 `webdav` 时解析出的 `[storage.webdav]` 段；否则为 `None`。
+    pub webdav: Option<WebdavConfig>,
+}
+
+/// `[storage.bdpan]` 段：百度网盘 `bdpan` 后端参数。
+#[derive(Debug, Clone)]
+pub struct BdpanConfig {
     /// 网盘对象根，必须位于 `/apps/bdpan/` 授权目录内。
     pub objects_root: String,
     /// 上传中转目录，必须是 `objects_root` 的子目录。
     pub tmp_root: String,
     /// `bdpan` CLI 绝对路径。
     pub bdpan_bin: PathBuf,
-    /// 单对象上限（字节）；`0` 表示不限制（推荐——实际大小只受网盘与本地磁盘约束）。
-    ///
-    /// 非 0 时超限在 batch 与 PUT 两处都直接拒绝（422），不做分片。
-    pub max_object_bytes: u64,
     /// 同时存在的 `bdpan` 子进程上限。
     pub max_bdpan_procs: usize,
     /// 非传输命令的固定超时，同时也是传输命令的启动宽限（秒）；`0` = 不设超时。
@@ -60,6 +104,61 @@ pub struct StorageConfig {
     /// 默认 102400（100 KiB/s）：4.5 GiB 对象的超时约 13 小时，只有平均速度低于
     /// 100 KiB/s 才会被判卡死——正常上传/下载远快于此，不会误杀。
     pub bdpan_min_throughput_bytes_per_sec: u64,
+}
+
+/// `[storage.webdav]` 段：WebDAV（OpenList）后端参数。
+///
+/// `Debug` 输出对 `password` 脱敏，不展示明文口令。
+#[derive(Clone)]
+pub struct WebdavConfig {
+    /// WebDAV 基础 URL，只允许 http/https。
+    pub url: String,
+    /// HTTP Basic 用户名。
+    pub username: String,
+    /// HTTP Basic 口令；不进入日志或错误，`Debug` 输出脱敏。
+    pub password: String,
+    /// 账号根内的对象根路径；`/` 表示账号根。
+    pub objects_root: String,
+    /// 上传中转目录，必须是 `objects_root` 的子目录。
+    pub tmp_root: String,
+    /// 同时进行的 WebDAV 请求上限。
+    pub max_requests: usize,
+    /// 单请求固定超时（秒）；`0` = 不设固定超时。
+    pub timeout_secs: u64,
+    /// 传输类请求的最低吞吐（字节/秒）；`0` = 不按文件大小放大超时。
+    pub min_throughput_bytes_per_sec: u64,
+}
+
+impl WebdavConfig {
+    /// 映射为 WebDAV 客户端的构造参数。
+    ///
+    /// `timeout_secs = 0` 映射为不设单请求固定超时；连接超时沿用客户端默认值。
+    pub fn client_config(&self) -> WebdavClientConfig {
+        let config =
+            WebdavClientConfig::new(self.url.clone(), self.username.clone(), self.password.clone())
+                .with_min_throughput(self.min_throughput_bytes_per_sec)
+                .with_max_requests(self.max_requests);
+        if self.timeout_secs == 0 {
+            config.without_request_timeout()
+        } else {
+            config.with_request_timeout(Duration::from_secs(self.timeout_secs))
+        }
+    }
+}
+
+impl fmt::Debug for WebdavConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("WebdavConfig")
+            .field("url", &self.url)
+            .field("username", &self.username)
+            .field("password", &"<redacted>")
+            .field("objects_root", &self.objects_root)
+            .field("tmp_root", &self.tmp_root)
+            .field("max_requests", &self.max_requests)
+            .field("timeout_secs", &self.timeout_secs)
+            .field("min_throughput_bytes_per_sec", &self.min_throughput_bytes_per_sec)
+            .finish()
+    }
 }
 
 /// `[cache]` 段。

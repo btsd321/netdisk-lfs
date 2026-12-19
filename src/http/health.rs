@@ -37,7 +37,7 @@ use tokio::sync::Mutex;
 use tracing::warn;
 
 use crate::bdpan::{BdpanClient, BdpanClientConfig, BdpanError, RetryPolicy as BdpanRetryPolicy};
-use crate::config::StorageConfig;
+use crate::config::BdpanConfig;
 use crate::http::AppState;
 use crate::store::OBJECTS_DIR;
 use crate::webdav::{
@@ -182,8 +182,8 @@ pub struct BdpanProbe {
 }
 
 impl BdpanProbe {
-    /// 按 `[storage]` 配置构造：沿用 `bdpan_bin` 与并发上限，换成探活专用超时与不重试。
-    pub fn from_storage(storage: &StorageConfig) -> Self {
+    /// 按 `[storage.bdpan]` 配置构造：沿用 `bdpan_bin` 与并发上限，换成探活专用超时与不重试。
+    pub fn from_storage(storage: &BdpanConfig) -> Self {
         let client = BdpanClient::new(
             BdpanClientConfig::from_storage(storage)
                 .with_timeout(PROBE_TIMEOUT)
@@ -267,9 +267,9 @@ pub struct WebdavProbe {
 impl WebdavProbe {
     /// 用探活专用客户端、对象根与 TTL 构造。
     ///
-    /// `objects_root` 是账号根内的对象根路径（如 `/` 或 `/bdpan/lfs`；当前配置尚未
-    /// 拆分，由调用方传入 `StorageConfig::objects_root`），探活路径固定落在其 `objects/`
-    /// 子目录内。`client` 必须是探活专用实例（独立并发、短超时、不重试）；也可直接用
+    /// `objects_root` 是账号根内的对象根路径（如 `/` 或 `/bdpan/lfs`；来自
+    /// `[storage.webdav] objects_root`），探活路径固定落在其 `objects/` 子目录内。
+    /// `client` 必须是探活专用实例（独立并发、短超时、不重试）；也可直接用
     /// [`Self::from_client_config`] 从客户端配置派生。
     pub fn new(client: WebdavClient, objects_root: &str, ttl: Duration) -> Self {
         Self { client, probe_dir: objects_probe_dir(objects_root), cache: CachedProbe::new(ttl) }

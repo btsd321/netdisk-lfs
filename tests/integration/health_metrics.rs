@@ -18,11 +18,12 @@ use std::time::Duration;
 use axum::Router;
 use axum::http::{Method, StatusCode};
 use http_body_util::BodyExt;
-use netdisk_lfs::webdav::{RetryPolicy as WebdavRetryPolicy, WebdavClient, WebdavClientConfig};
 use netdisk_lfs::{
-    AccountsConfig, AppState, AuthConfig, BackendState, BdpanClient, BdpanProbe, Cache,
-    CacheConfig, Config, FakeStore, ObjectStore, Oid, PROBE_TTL, RetryPolicy, Role, RuntimeEnv,
-    ServerConfig, StorageConfig, StorageProbe, UserConfig, WebdavProbe, router,
+    AccountsConfig, AppState, AuthConfig, BackendKind, BackendState, BdpanClient, BdpanConfig,
+    BdpanProbe, BlobFuture, Cache, CacheConfig, Config, DEFAULT_CHUNK_SIZE_BYTES, FakeStore,
+    GetOutcome, ObjectStore, Oid, PROBE_TTL, RetryPolicy, Role, RuntimeEnv, ServerConfig,
+    StorageBackend, StorageConfig, StorageProbe, UserConfig, WebdavBlobStore, WebdavClient,
+    WebdavClientConfig, WebdavError, WebdavOverwrite, WebdavProbe, WebdavRetryPolicy, router,
 };
 use serde_json::{Value, json};
 use tower::ServiceExt;
@@ -101,6 +102,7 @@ fn max_users() -> &'static [(&'static str, Role)] {
     &[("alice", Role::Readwrite)]
 }
 
+/// 构造健康检查测试用配置：存储段沿用 bdpan 占位配置并指定认证用户。
 fn test_config(root: &Path, users: &[(&str, Role)]) -> Config {
     let mut auth_users = BTreeMap::new();
     for (name, role) in users {
@@ -115,13 +117,18 @@ fn test_config(root: &Path, users: &[(&str, Role)]) -> Config {
             public_base: String::new(),
         },
         storage: StorageConfig {
-            objects_root: REMOTE_OBJECTS_ROOT.to_owned(),
-            tmp_root: REMOTE_TMP_ROOT.to_owned(),
-            bdpan_bin: fixture_bin(),
+            backend: StorageBackend::Bdpan,
             max_object_bytes: MAX_OBJECT_BYTES,
-            max_bdpan_procs: 1,
-            bdpan_timeout_secs: 300,
-            bdpan_min_throughput_bytes_per_sec: 102_400,
+            chunk_size_bytes: DEFAULT_CHUNK_SIZE_BYTES,
+            bdpan: Some(BdpanConfig {
+                objects_root: REMOTE_OBJECTS_ROOT.to_owned(),
+                tmp_root: REMOTE_TMP_ROOT.to_owned(),
+                bdpan_bin: fixture_bin(),
+                max_bdpan_procs: 1,
+                bdpan_timeout_secs: 300,
+                bdpan_min_throughput_bytes_per_sec: 102_400,
+            }),
+            webdav: None,
         },
         cache: CacheConfig { dir: root.join("cache"), max_bytes: CACHE_MAX_BYTES },
         accounts: AccountsConfig { db: root.join("accounts.db"), ..AccountsConfig::default() },
@@ -171,6 +178,23 @@ fn webdav_client(
 fn webdav_probe(server: &FakeWebdav, objects_root: &str, ttl: Duration) -> WebdavProbe {
     let client = webdav_client(server, "probe-user", "probe-secret", Duration::from_secs(2));
     WebdavProbe::new(client, objects_root, ttl)
+}
+
+/// 仅通过 crate 根导出构造 WebdavProbe 与 WebdavBlobStore，确认根 API 类型可解析。
+#[test]
+fn given_root_exports_when_building_webdav_probe_and_store_then_types_resolve() {
+    let config = WebdavClientConfig::new("http://example.test/dav", "user", "root-api-password");
+    let probe = WebdavProbe::from_client_config(&config, "/").expect("根 API 应能构造探活器");
+    let client = WebdavClient::new(config).expect("根 API 应能构造客户端");
+    let _store = WebdavBlobStore::new(client);
+
+    assert_eq!(probe.backend_kind(), BackendKind::Webdav);
+    // 其余根导出只需保证类型/别名可解析；具体行为由对应模块单测覆盖。
+    let _: Option<GetOutcome> = None;
+    let _: Option<WebdavError> = None;
+    let _: Option<BlobFuture<'static, ()>> = None;
+    let _: WebdavRetryPolicy = WebdavRetryPolicy::none();
+    let _: WebdavOverwrite = WebdavOverwrite::FailIfExists;
 }
 
 /// 假 WebDAV 收到的 `HEAD` 路径（按到达顺序）。

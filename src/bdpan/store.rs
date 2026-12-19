@@ -7,13 +7,13 @@
 use std::path::Path;
 
 use crate::bdpan::{BdpanBlobStore, BdpanClient};
-use crate::config::StorageConfig;
-use crate::store::{CasStore, ObjectMeta, ObjectStore, Oid, Quota, StoreFuture};
+use crate::config::{ConfigError, StorageConfig};
+use crate::store::{CasStore, ChunkSizeError, ObjectMeta, ObjectStore, Oid, Quota, StoreFuture};
 
 /// 网盘后端实现的 [`ObjectStore`]。
 ///
-/// 构造时不做任何 IO：`bdpan` 只在第一次操作时才会被调用，所以构造失败的可能性都
-/// 留在真实调用点上（B4 可以在启动时跑一次 `whoami` 提前发现）。
+/// 构造时不访问 `bdpan`：子进程只在第一次操作时才会被调用；[`Self::from_storage`]
+/// 只做配置形态校验，可能在构造期返回 [`ConfigError`]。
 #[derive(Debug)]
 pub struct BdpanStore {
     inner: CasStore<BdpanBlobStore>,
@@ -32,16 +32,33 @@ impl BdpanStore {
         Self { inner: CasStore::new(BdpanBlobStore::new(client), objects_root, tmp_root) }
     }
 
-    /// 从 `[storage]` 配置构造。
-    pub fn from_storage(storage: &StorageConfig) -> Self {
-        Self {
-            inner: CasStore::new(
-                BdpanBlobStore::from_storage(storage),
-                storage.objects_root.clone(),
-                storage.tmp_root.clone(),
-            ),
-        }
+    /// 从 `[storage]` 配置构造（兼容入口）：要求已配置 `[storage.bdpan]`，使用 `chunk_size_bytes`。
+    ///
+    /// # Errors
+    /// 缺少 `[storage.bdpan]` 或 `chunk_size_bytes = 0` 时返回 [`ConfigError`]。
+    pub fn from_storage(storage: &StorageConfig) -> Result<Self, ConfigError> {
+        let bdpan = storage.bdpan.as_ref().ok_or_else(|| {
+            ConfigError::Invalid("BdpanStore::from_storage 需要 [storage.bdpan] 段".to_owned())
+        })?;
+        let inner = CasStore::new(
+            BdpanBlobStore::from_storage(bdpan),
+            bdpan.objects_root.clone(),
+            bdpan.tmp_root.clone(),
+        )
+        .with_chunk_size(storage.chunk_size_bytes)
+        .map_err(chunk_size_config_error)?;
+        Ok(Self { inner })
     }
+
+    /// 当前分片阈值（字节）。
+    pub fn chunk_size_bytes(&self) -> u64 {
+        self.inner.chunk_size_bytes()
+    }
+}
+
+/// 把 `CasStore` 的分片大小错误转成配置错误。
+fn chunk_size_config_error(source: ChunkSizeError) -> ConfigError {
+    ConfigError::Invalid(format!("storage.chunk_size_bytes 无效：{source}"))
 }
 
 impl ObjectStore for BdpanStore {

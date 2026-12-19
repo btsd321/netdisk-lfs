@@ -16,8 +16,9 @@ use axum::http::header;
 use axum::http::{HeaderMap, Method, Request, StatusCode};
 use http_body_util::BodyExt;
 use netdisk_lfs::{
-    AccountsConfig, AppState, AuthConfig, CacheConfig, Config, FakeStore, ObjectStore, Oid, Role,
-    RuntimeEnv, ServerConfig, StorageConfig, UserConfig, router,
+    AccountsConfig, AppState, AuthConfig, BdpanConfig, CacheConfig, Config,
+    DEFAULT_CHUNK_SIZE_BYTES, FakeStore, ObjectStore, Oid, Role, RuntimeEnv, ServerConfig,
+    StorageBackend, StorageConfig, UserConfig, router,
 };
 use serde_json::{Value, json};
 use tower::ServiceExt;
@@ -101,6 +102,7 @@ impl TestApp {
     }
 }
 
+/// 构造传输测试用配置：存储段沿用 bdpan 占位配置并指定单对象上限。
 fn test_config(data_dir: &Path, max_object_bytes: u64) -> Config {
     let mut auth_users = BTreeMap::new();
     for (name, role) in USERS {
@@ -115,13 +117,18 @@ fn test_config(data_dir: &Path, max_object_bytes: u64) -> Config {
             public_base: String::new(),
         },
         storage: StorageConfig {
-            objects_root: "/apps/bdpan/lfs".to_owned(),
-            tmp_root: "/apps/bdpan/lfs/tmp".to_owned(),
-            bdpan_bin: "/bin/true".into(),
+            backend: StorageBackend::Bdpan,
             max_object_bytes,
-            max_bdpan_procs: 1,
-            bdpan_timeout_secs: 300,
-            bdpan_min_throughput_bytes_per_sec: 102_400,
+            chunk_size_bytes: DEFAULT_CHUNK_SIZE_BYTES,
+            bdpan: Some(BdpanConfig {
+                objects_root: "/apps/bdpan/lfs".to_owned(),
+                tmp_root: "/apps/bdpan/lfs/tmp".to_owned(),
+                bdpan_bin: "/bin/true".into(),
+                max_bdpan_procs: 1,
+                bdpan_timeout_secs: 300,
+                bdpan_min_throughput_bytes_per_sec: 102_400,
+            }),
+            webdav: None,
         },
         cache: CacheConfig { dir: data_dir.join("cache"), max_bytes: 1024 },
         accounts: AccountsConfig { db: data_dir.join("accounts.db"), ..AccountsConfig::default() },
@@ -290,7 +297,7 @@ async fn given_body_over_limit_when_put_then_422_and_no_object_no_leftover() {
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
     assert!(
         body["message"].as_str().is_some_and(|message| message.contains("上限")),
-        "错误信息应说明单文件上限：{body}"
+        "错误信息应说明单对象上限：{body}"
     );
     assert_error_contract(&headers, &body);
     app.assert_absent(&oid).await;

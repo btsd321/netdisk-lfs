@@ -15,10 +15,11 @@
 # config.toml.example。本文件由仓库分发，安装到 /etc/systemd/system/netdisk-lfs.service。
 
 [Unit]
-Description=netdisk-lfs — 以百度网盘为对象存储的自建 Git LFS 服务端
+Description=netdisk-lfs — 以 WebDAV（默认，可切换 bdpan）为对象存储的自建 Git LFS 服务端
 Documentation=https://github.com/btsd321/netdisk-lfs/blob/develop/docs/deploy.md
 Documentation=file:/usr/share/doc/netdisk-lfs/deploy.md
-# bdpan 要访问网盘，等网络就绪再启动；即便网盘晚到，Restart=always 也会兜住。
+# 存储后端要访问网络（OpenList WebDAV 或 bdpan/百度网盘），等网络就绪再启动；
+# 即便后端晚到，Restart=always 也会兜住。
 After=network-online.target
 Wants=network-online.target
 
@@ -40,9 +41,18 @@ Environment=NETDISK_LFS_ENV=prod
 # 本地数据根：上传缓冲取 $NETDISK_LFS_DATA_DIR/upload；config.toml 里 cache.dir
 # 通常指向 $NETDISK_LFS_DATA_DIR/cache，保持一致。
 Environment=NETDISK_LFS_DATA_DIR=/var/lib/netdisk-lfs
-# bdpan 装在 ~/.local/bin 且自身可能再调用同目录下的工具；system unit 默认 PATH
-# 不含家目录，必须显式补上，否则 bdpan 内部调用会隐性失败。
+# 使用 bdpan 后端时，bdpan 装在 ~/.local/bin 且自身可能再调用同目录下的工具；
+# system unit 默认 PATH 不含家目录，必须显式补上，否则 bdpan 内部调用会隐性失败。
+# WebDAV 后端不使用该 PATH 项，保留它便于随时切回 bdpan。
 Environment=PATH=/home/lixinlong/.local/bin:/usr/local/bin:/usr/bin:/bin
+
+# 可选 WebDAV 口令文件（权限 600，属主运行用户），内容形如：
+#   NETDISK_LFS_WEBDAV_PASSWORD=...
+# 前缀 `-` 表示文件不存在也不报错（bdpan 部署或口令写在 config.toml 时可省略）。
+# 创建方式：
+#   sudo install -m 600 -o lixinlong -g lixinlong /dev/null /etc/netdisk-lfs/webdav.env
+#   sudoedit /etc/netdisk-lfs/webdav.env
+EnvironmentFile=-/etc/netdisk-lfs/webdav.env
 
 # 配置里含账号口令哈希，权限 600、只给运行用户读。
 ExecStart=/usr/local/bin/netdisk-lfs --config /etc/netdisk-lfs/config.toml
@@ -90,9 +100,10 @@ LockPersonality=true
 RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
 
 # ProtectHome 刻意**不**设为 true，也不能只靠 read-only 了事：
-#   bdpan 的登录凭据在 ~/.config/bdpan/（config.json、.token_key），token 每 30 天
-#   到期后由 CLI 自动续期，续期要**写**这个目录；`ProtectHome=true` 会把 /home 变成
-#   空目录，bdpan 既找不到凭据也无法续期，表现为 /healthz 一直 auth_failed。
+#   使用 bdpan 后端时，bdpan 的登录凭据在 ~/.config/bdpan/（config.json、
+#   .token_key），token 每 30 天到期后由 CLI 自动续期，续期要**写**这个目录；
+#   `ProtectHome=true` 会把 /home 变成空目录，bdpan 既找不到凭据也无法续期，表现为
+#   /healthz 一直 auth_failed。保留该目录可切换回 bdpan。
 #   保守可选加固（确认 token 目录后二选一启用，注意 read-only 仍允许读+执行
 #   ~/.local/bin/bdpan，只有 true 会把 home 藏掉）：
 #

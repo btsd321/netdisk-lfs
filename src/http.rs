@@ -598,11 +598,13 @@ mod tests {
         verify_href,
     };
     use crate::config::{
-        AccountsConfig, AuthConfig, CacheConfig, Config, RuntimeEnv, ServerConfig, StorageConfig,
+        AccountsConfig, AuthConfig, BdpanConfig, CacheConfig, Config, RuntimeEnv, ServerConfig,
+        StorageBackend, StorageConfig,
     };
-    use crate::store::Oid;
+    use crate::store::{DEFAULT_CHUNK_SIZE_BYTES, Oid};
     use axum::http::{HeaderMap, HeaderName, HeaderValue};
 
+    /// 构造测试用配置：存储段沿用 bdpan 占位配置，仅验证 HTTP 层行为。
     fn test_config(public_base: &str, listen: &str) -> Config {
         Config {
             server: ServerConfig {
@@ -610,13 +612,18 @@ mod tests {
                 public_base: public_base.to_owned(),
             },
             storage: StorageConfig {
-                objects_root: "/apps/bdpan/lfs".to_owned(),
-                tmp_root: "/apps/bdpan/lfs/tmp".to_owned(),
-                bdpan_bin: "/bin/true".into(),
+                backend: StorageBackend::Bdpan,
                 max_object_bytes: 1024,
-                max_bdpan_procs: 1,
-                bdpan_timeout_secs: 300,
-                bdpan_min_throughput_bytes_per_sec: 102_400,
+                chunk_size_bytes: DEFAULT_CHUNK_SIZE_BYTES,
+                bdpan: Some(BdpanConfig {
+                    objects_root: "/apps/bdpan/lfs".to_owned(),
+                    tmp_root: "/apps/bdpan/lfs/tmp".to_owned(),
+                    bdpan_bin: "/bin/true".into(),
+                    max_bdpan_procs: 1,
+                    bdpan_timeout_secs: 300,
+                    bdpan_min_throughput_bytes_per_sec: 102_400,
+                }),
+                webdav: None,
             },
             cache: CacheConfig { dir: std::env::temp_dir(), max_bytes: 0 },
             accounts: AccountsConfig {

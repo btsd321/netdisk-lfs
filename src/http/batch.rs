@@ -211,7 +211,7 @@ async fn negotiate(
                 oid,
                 *size,
                 422,
-                format!("对象 {oid} 大小 {size} 字节超过单文件上限 {max_object_bytes} 字节"),
+                format!("对象 {oid} 大小 {size} 字节超过单对象上限 {max_object_bytes} 字节"),
             ));
             continue;
         }
