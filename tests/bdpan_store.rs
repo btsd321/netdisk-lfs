@@ -10,6 +10,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
+use netdisk_lfs::bdpan::BdpanBlobStore;
+use netdisk_lfs::store::{BlobError, BlobStore, Overwrite};
 use netdisk_lfs::{
     BdpanClient, BdpanClientConfig, BdpanError, BdpanStore, ObjectStore, Oid, RetryPolicy,
     StoreError, hash_file,
@@ -105,6 +107,11 @@ impl Fixture {
             REMOTE_OBJECTS_ROOT,
             REMOTE_TMP_ROOT,
         )
+    }
+
+    /// 直接指向桩的原始文件层，用于 `BlobStore` 层用例。
+    fn blob(&self) -> BdpanBlobStore {
+        BdpanBlobStore::new(self.client(Duration::from_secs(30), RetryPolicy::none(), &[]))
     }
 
     /// 桩网盘里的本地路径（`relative` 相对 `/apps/bdpan/lfs/`）。
@@ -462,4 +469,89 @@ async fn given_logged_in_stub_when_whoami_then_ok() {
     let client = fixture.client(Duration::from_secs(30), RetryPolicy::none(), &[]);
 
     client.whoami().await.expect("桩的登录态应正常");
+}
+
+#[tokio::test]
+async fn given_missing_remote_when_blob_stat_get_delete_then_none_not_found_idempotent() {
+    let fixture = Fixture::new();
+    let blob = fixture.blob();
+    let remote = format!("{REMOTE_TMP_ROOT}/missing.bin");
+
+    assert_eq!(blob.stat(&remote).await.expect("探测不算错误"), None);
+    let err = blob
+        .get_file(&remote, &fixture.dir.path().join("missing-out.bin"), 10)
+        .await
+        .expect_err("缺失远端文件应报 NotFound");
+    assert!(matches!(err, BlobError::NotFound { .. }), "实际错误：{err}");
+    blob.delete(&remote).await.expect("删除不存在的远端文件应幂等成功");
+}
+
+#[tokio::test]
+async fn given_taken_remote_name_when_blob_put_file_then_already_exists_and_stray_cleaned() {
+    let fixture = Fixture::new();
+    let blob = fixture.blob();
+    let (_, source) = fixture.source("local.bin", b"new bytes").await;
+    let remote = format!("{REMOTE_TMP_ROOT}/occupied.bin");
+    fs::write(fixture.remote_path("tmp/occupied.bin"), b"old").expect("摆一个已有远端文件");
+
+    let err = blob.put_file(&remote, &source).await.expect_err("同名上传应报冲突");
+
+    assert!(matches!(err, BlobError::AlreadyExists { .. }), "实际错误：{err}");
+    assert_eq!(
+        fs::read(fixture.remote_path("tmp/occupied.bin")).expect("读旧文件"),
+        b"old",
+        "冲突不得覆盖已有远端文件"
+    );
+    let leftovers: Vec<String> = fs::read_dir(fixture.remote_path("tmp"))
+        .expect("列 tmp")
+        .filter_map(Result::ok)
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .filter(|name| name.starts_with("occupied.bin"))
+        .collect();
+    assert_eq!(leftovers, vec!["occupied.bin".to_owned()], "被改名的副本应被清理：{leftovers:?}");
+}
+
+#[tokio::test]
+async fn given_existing_destination_when_blob_move_file_forbid_then_already_exists() {
+    let fixture = Fixture::new();
+    let blob = fixture.blob();
+    fs::write(fixture.remote_path("tmp/move.bin"), b"src").expect("写待移动文件");
+    fs::create_dir_all(fixture.remote_path("objects/ff/ff")).expect("建目标目录");
+    fs::write(fixture.remote_path("objects/ff/ff/move.bin"), b"dst").expect("写目标文件");
+
+    let err = blob
+        .move_file(
+            &format!("{REMOTE_TMP_ROOT}/move.bin"),
+            &format!("{REMOTE_OBJECTS_ROOT}/objects/ff/ff/move.bin"),
+            Overwrite::Forbid,
+        )
+        .await
+        .expect_err("目标已存在且不允许覆盖应报冲突");
+
+    assert!(matches!(err, BlobError::AlreadyExists { .. }), "实际错误：{err}");
+    assert_eq!(fs::read(fixture.remote_path("tmp/move.bin")).expect("源文件仍在"), b"src");
+    assert_eq!(fs::read(fixture.remote_path("objects/ff/ff/move.bin")).expect("目标未变"), b"dst");
+}
+
+#[tokio::test]
+async fn given_existing_destination_when_blob_move_file_allow_then_replaced() {
+    let fixture = Fixture::new();
+    let blob = fixture.blob();
+    fs::write(fixture.remote_path("tmp/replace.bin"), b"new").expect("写待移动文件");
+    fs::create_dir_all(fixture.remote_path("objects/ee/ee")).expect("建目标目录");
+    fs::write(fixture.remote_path("objects/ee/ee/replace.bin"), b"old").expect("写旧目标文件");
+
+    blob.move_file(
+        &format!("{REMOTE_TMP_ROOT}/replace.bin"),
+        &format!("{REMOTE_OBJECTS_ROOT}/objects/ee/ee/replace.bin"),
+        Overwrite::Allow,
+    )
+    .await
+    .expect("允许覆盖时应替换目标");
+
+    assert!(!fixture.remote_path("tmp/replace.bin").exists(), "源文件应被移走");
+    assert_eq!(
+        fs::read(fixture.remote_path("objects/ee/ee/replace.bin")).expect("读新目标"),
+        b"new"
+    );
 }
