@@ -5,6 +5,7 @@ use std::future::Future;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use reqwest::header::{CONTENT_LENGTH, CONTENT_RANGE, HeaderValue, RANGE};
@@ -223,22 +224,24 @@ pub enum Overwrite {
 pub enum GetOutcome {
     /// 服务端返回 200 或 206，响应体已写入 `dest`。
     Downloaded {
-        /// 本次调用写入的字节数。
+        /// 本次调用新增到 `dest` 的字节数（跨重试累计后的净新增；若发生过 200
+        /// 回退重写，则为重写后的完整长度）。
         bytes_written: u64,
         /// 写完后 `dest` 的总大小。
         total_bytes: u64,
         /// 服务端报告的对象总大小（来自 `Content-Range` 或 `Content-Length`）。
         remote_size: Option<u64>,
-        /// 是否从已有内容续传（服务端返回 206 且本次从非零偏移追加）。
+        /// 本次调用是否在调用开始前已有的内容上续传（调用前 `dest` 非空且期间未被
+        /// 200 回退重置）。
         resumed: bool,
     },
-    /// 服务端返回 416；`dest` 未被修改。
+    /// 最后一次尝试收到 416；416 响应本身不修改 `dest`（此前重试可能已写入部分数据）。
     ///
-    /// 上层据此判断：`requested_offset == remote_size` 说明已有内容正好覆盖完整对象；
-    /// 大于则是越界，需要截断后重下；`remote_size` 为 `None` 时说明服务端没有给出
-    /// `Content-Range: bytes */<total>`，只能按失败处理。
+    /// `requested_offset` 是本次调用开始时的 `dest` 长度，而不是最后一次请求的偏移；
+    /// 上层判断已完成还是越界时应结合当前 `dest` 长度或最终哈希。`remote_size` 为
+    /// `None` 时说明服务端没有给出 `Content-Range: bytes */<total>`，只能按失败处理。
     RangeNotSatisfiable {
-        /// 本次请求的起始偏移（即调用时 `dest` 的已有长度）。
+        /// 本次调用开始时的 `dest` 长度。
         requested_offset: u64,
         /// 服务端在 `Content-Range: bytes */<total>` 中报告的总大小。
         remote_size: Option<u64>,
@@ -263,7 +266,7 @@ pub struct WebdavClientConfig {
     pub request_timeout: Option<Duration>,
     /// 传输类请求的最低吞吐（字节/秒）；`0` = 不按大小放大超时。
     pub min_throughput_bytes_per_sec: u64,
-    /// 重试策略。
+    /// 重试策略（`MOVE` 除外：`MOVE` 始终不自动重试）。
     pub retry: RetryPolicy,
     /// 同时进行的 WebDAV 请求上限（信号量许可数）。
     pub max_requests: usize,
@@ -354,9 +357,10 @@ impl fmt::Debug for WebdavClientConfig {
 
 /// 最小 WebDAV HTTP 客户端。
 ///
-/// 所有方法都带并发限流、超时与指数退避重试；只有网络、超时与可重试状态码会重试，
-/// 业务 4xx、鉴权失败与 416 不会。future 被外部取消（Drop）时循环随之停止，不会在
-/// 后台继续重试。
+/// 除 `MOVE` 外的方法都带并发限流、超时与指数退避重试；只有网络、超时与可重试状态
+/// 码会重试，业务 4xx、鉴权失败与 416 不会。`MOVE` 因为「首次可能已成功但响应丢失」，
+/// 重试会拿到 404/412 而误报，始终不自动重试。future 被外部取消（Drop）时循环随之
+/// 停止，不会在后台继续重试。
 pub struct WebdavClient {
     http: reqwest::Client,
     base_url: Url,
@@ -430,7 +434,7 @@ impl WebdavClient {
     /// 成功响应必须带 `Content-Length`；缺失视为响应形状异常。
     pub async fn head(&self, path: &str) -> Result<Option<u64>, WebdavError> {
         let url = self.request_url(path)?;
-        self.run_with_retry("HEAD", path, None, || async {
+        self.run_with_retry("HEAD", path, None, self.retry, || async {
             let response = self
                 .request_builder(Method::HEAD, url.clone(), self.timeout_for(None))
                 .send()
@@ -465,7 +469,7 @@ impl WebdavClient {
             return Err(local_io(local, "打开上传源", io::Error::other("不是普通文件")));
         }
         let size = metadata.len();
-        self.run_with_retry("PUT", path, Some(size), || async {
+        self.run_with_retry("PUT", path, Some(size), self.retry, || async {
             let file = tokio::fs::File::open(local)
                 .await
                 .map_err(|source| local_io(local, "打开上传源", source))?;
@@ -487,10 +491,11 @@ impl WebdavClient {
     /// `GET`：下载（或续传）到本地 `dest`。
     ///
     /// `dest` 已存在时从它的长度发出 `Range: bytes=<len>-`：
-    /// - 206：校验 `Content-Range` 起点后追加写入；
+    /// - 206：校验 `Content-Range` 起点与声明长度，确认响应体字节数吻合后追加写入；
     /// - 200：服务端忽略 Range，截断 `dest` 从头重写；
-    /// - 416：不修改 `dest`，返回 [`GetOutcome::RangeNotSatisfiable`]，带上请求偏移与
-    ///   服务端报告的总大小，供上层判断已完成还是越界。
+    /// - 416：不写入本次响应体，返回 [`GetOutcome::RangeNotSatisfiable`]，带上本次调用
+    ///   开始时的 `dest` 长度与服务端报告的总大小，供上层结合本地文件判断已完成还是
+    ///   越界。
     ///
     /// `expected_size` 只用于推导单请求超时与后续判断，不用于截断响应体。
     pub async fn get_file(
@@ -500,106 +505,153 @@ impl WebdavClient {
         expected_size: Option<u64>,
     ) -> Result<GetOutcome, WebdavError> {
         let url = self.request_url(path)?;
-        self.run_with_retry("GET", path, expected_size, || async {
-            let offset = existing_len(dest).await?;
-            let mut request =
-                self.request_builder(Method::GET, url.clone(), self.timeout_for(expected_size));
-            if offset > 0 {
-                let range = HeaderValue::from_str(&format!("bytes={offset}-")).map_err(|_| {
-                    WebdavError::Unexpected {
-                        operation: "GET",
-                        path: path.to_owned(),
-                        detail: "构造 Range 头失败".to_owned(),
-                    }
-                })?;
-                request = request.header(RANGE, range);
-            }
-            let mut response =
-                request.send().await.map_err(|source| transport_error("GET", path, source))?;
-            let status = response.status();
-            if status == StatusCode::RANGE_NOT_SATISFIABLE {
-                let remote_size = response
-                    .headers()
-                    .get(CONTENT_RANGE)
-                    .and_then(|value| value.to_str().ok())
-                    .and_then(parse_unsatisfied_total);
-                return Ok(GetOutcome::RangeNotSatisfiable {
-                    requested_offset: offset,
-                    remote_size,
-                });
-            }
-            if let Some(err) = status_error("GET", path, status) {
-                return Err(err);
-            }
-            let (start_offset, resumed, remote_size) = match status.as_u16() {
-                206 => {
-                    let content_range = response
+        // 重试会改变当前 dest 长度：统计字段以调用开始时的长度为准，而不是最后一次
+        // attempt 的偏移。
+        let initial_len = existing_len(dest).await?;
+        let restarted = AtomicBool::new(false);
+        let outcome = self
+            .run_with_retry("GET", path, expected_size, self.retry, || async {
+                let offset = existing_len(dest).await?;
+                let mut request =
+                    self.request_builder(Method::GET, url.clone(), self.timeout_for(expected_size));
+                if offset > 0 {
+                    let range = HeaderValue::from_str(&format!("bytes={offset}-")).map_err(|_| {
+                        WebdavError::Unexpected {
+                            operation: "GET",
+                            path: path.to_owned(),
+                            detail: "构造 Range 头失败".to_owned(),
+                        }
+                    })?;
+                    request = request.header(RANGE, range);
+                }
+                let mut response =
+                    request.send().await.map_err(|source| transport_error("GET", path, source))?;
+                let status = response.status();
+                if status == StatusCode::RANGE_NOT_SATISFIABLE {
+                    let remote_size = response
                         .headers()
                         .get(CONTENT_RANGE)
                         .and_then(|value| value.to_str().ok())
-                        .and_then(parse_content_range)
-                        .ok_or_else(|| WebdavError::Unexpected {
-                            operation: "GET",
-                            path: path.to_owned(),
-                            detail: "206 响应缺少合法的 Content-Range".to_owned(),
-                        })?;
-                    if content_range.start != offset {
-                        return Err(WebdavError::Unexpected {
-                            operation: "GET",
-                            path: path.to_owned(),
-                            detail: format!(
-                                "206 Content-Range 起始 {} 与请求偏移 {offset} 不一致",
-                                content_range.start
-                            ),
-                        });
+                        .and_then(parse_unsatisfied_total);
+                    return Ok(GetOutcome::RangeNotSatisfiable {
+                        requested_offset: offset,
+                        remote_size,
+                    });
+                }
+                if let Some(err) = status_error("GET", path, status) {
+                    return Err(err);
+                }
+                let (start_offset, resumed, expected_body, remote_size) =
+                    match status.as_u16() {
+                        206 => {
+                            let content_range = response
+                                .headers()
+                                .get(CONTENT_RANGE)
+                                .and_then(|value| value.to_str().ok())
+                                .and_then(parse_content_range)
+                                .ok_or_else(|| WebdavError::Unexpected {
+                                    operation: "GET",
+                                    path: path.to_owned(),
+                                    detail: "206 响应缺少合法的 Content-Range".to_owned(),
+                                })?;
+                            if content_range.start != offset {
+                                return Err(WebdavError::Unexpected {
+                                    operation: "GET",
+                                    path: path.to_owned(),
+                                    detail: format!(
+                                        "206 Content-Range 起始 {} 与请求偏移 {offset} 不一致",
+                                        content_range.start
+                                    ),
+                                });
+                            }
+                            let expected_body = content_range
+                                .end
+                                .checked_sub(content_range.start)
+                                .and_then(|length| length.checked_add(1))
+                                .ok_or_else(|| WebdavError::Unexpected {
+                                    operation: "GET",
+                                    path: path.to_owned(),
+                                    detail: "206 Content-Range 长度计算溢出".to_owned(),
+                                })?;
+                            (offset, offset > 0, Some(expected_body), content_range.total)
+                        },
+                        200 => {
+                            if offset > 0 {
+                                restarted.store(true, Ordering::Relaxed);
+                            }
+                            (0, false, None, content_length_header(&response))
+                        },
+                        other => {
+                            return Err(WebdavError::Unexpected {
+                                operation: "GET",
+                                path: path.to_owned(),
+                                detail: format!("GET 返回了未预期的成功状态 {other}"),
+                            });
+                        },
+                    };
+                let mut file = if resumed {
+                    let mut file = tokio::fs::OpenOptions::new()
+                        .write(true)
+                        .open(dest)
+                        .await
+                        .map_err(|source| local_io(dest, "打开下载目标续写", source))?;
+                    file.seek(io::SeekFrom::Start(start_offset))
+                        .await
+                        .map_err(|source| local_io(dest, "定位下载目标", source))?;
+                    file
+                } else {
+                    tokio::fs::File::create(dest)
+                        .await
+                        .map_err(|source| local_io(dest, "创建下载目标", source))?
+                };
+                let mut written = 0u64;
+                while let Some(chunk) =
+                    response.chunk().await.map_err(|source| transport_error("GET", path, source))?
+                {
+                    if chunk.is_empty() {
+                        continue;
                     }
-                    (offset, offset > 0, content_range.total)
-                },
-                200 => (0, false, content_length_header(&response)),
-                other => {
+                    file.write_all(&chunk)
+                        .await
+                        .map_err(|source| local_io(dest, "写入下载目标", source))?;
+                    written = written.saturating_add(chunk.len() as u64);
+                }
+                if let Some(expected_body) = expected_body
+                    && written != expected_body
+                {
                     return Err(WebdavError::Unexpected {
                         operation: "GET",
                         path: path.to_owned(),
-                        detail: format!("GET 返回了未预期的成功状态 {other}"),
+                        detail: format!(
+                            "206 响应体写入 {written} 字节，与 Content-Range 声明的 {expected_body} 字节不符"
+                        ),
                     });
-                },
-            };
-            let mut file = if resumed {
-                let mut file = tokio::fs::OpenOptions::new()
-                    .write(true)
-                    .open(dest)
-                    .await
-                    .map_err(|source| local_io(dest, "打开下载目标续写", source))?;
-                file.seek(io::SeekFrom::Start(start_offset))
-                    .await
-                    .map_err(|source| local_io(dest, "定位下载目标", source))?;
-                file
-            } else {
-                tokio::fs::File::create(dest)
-                    .await
-                    .map_err(|source| local_io(dest, "创建下载目标", source))?
-            };
-            let mut written = 0u64;
-            while let Some(chunk) =
-                response.chunk().await.map_err(|source| transport_error("GET", path, source))?
-            {
-                if chunk.is_empty() {
-                    continue;
                 }
-                file.write_all(&chunk)
-                    .await
-                    .map_err(|source| local_io(dest, "写入下载目标", source))?;
-                written = written.saturating_add(chunk.len() as u64);
-            }
-            file.flush().await.map_err(|source| local_io(dest, "刷新下载目标", source))?;
-            Ok(GetOutcome::Downloaded {
-                bytes_written: written,
-                total_bytes: start_offset.saturating_add(written),
-                remote_size,
-                resumed,
+                file.flush().await.map_err(|source| local_io(dest, "刷新下载目标", source))?;
+                Ok(GetOutcome::Downloaded {
+                    bytes_written: written,
+                    total_bytes: start_offset.saturating_add(written),
+                    remote_size,
+                    resumed,
+                })
             })
+            .await?;
+        let restarted = restarted.load(Ordering::Relaxed);
+        Ok(match outcome {
+            GetOutcome::Downloaded { total_bytes, remote_size, resumed, .. } => {
+                let bytes_written =
+                    if restarted { total_bytes } else { total_bytes.saturating_sub(initial_len) };
+                GetOutcome::Downloaded {
+                    bytes_written,
+                    total_bytes,
+                    remote_size,
+                    resumed: resumed && initial_len > 0 && !restarted,
+                }
+            },
+            GetOutcome::RangeNotSatisfiable { remote_size, .. } => {
+                GetOutcome::RangeNotSatisfiable { requested_offset: initial_len, remote_size }
+            },
         })
-        .await
     }
 
     /// `MKCOL`：创建单个集合（目录）。
@@ -610,7 +662,7 @@ impl WebdavClient {
     pub async fn mkcol(&self, path: &str) -> Result<(), WebdavError> {
         let url = self.request_url(path)?;
         let method = dav_method("MKCOL", b"MKCOL")?;
-        self.run_with_retry("MKCOL", path, None, || async {
+        self.run_with_retry("MKCOL", path, None, self.retry, || async {
             let response = self
                 .request_builder(method.clone(), url.clone(), self.timeout_for(None))
                 .send()
@@ -628,6 +680,10 @@ impl WebdavClient {
     ///
     /// `Destination` 使用基于同一基础 URL 拼出的绝对 URI；`Overwrite` 明确覆盖或
     /// 拒绝覆盖目标。
+    ///
+    /// **不自动重试**：首次请求可能已被服务端执行但响应丢失，此时重试会拿到 404
+    /// （源已不存在）或 412（目标已存在），无法与真实失败区分。`MOVE` 始终只发送一次
+    /// 请求；需要重试时由上层先确认源/目标状态（如 HEAD destination）再决定。
     pub async fn move_path(
         &self,
         source: &str,
@@ -647,7 +703,7 @@ impl WebdavClient {
             Overwrite::FailIfExists => "F",
         };
         let method = dav_method("MOVE", b"MOVE")?;
-        self.run_with_retry("MOVE", source, None, || async {
+        self.run_with_retry("MOVE", source, None, RetryPolicy::none(), || async {
             let response = self
                 .request_builder(method.clone(), source_url.clone(), self.timeout_for(None))
                 .header(HEADER_DESTINATION, destination_header.clone())
@@ -663,10 +719,11 @@ impl WebdavClient {
         .await
     }
 
-    /// `DELETE`：删除文件；本来就不存在时返回 `Ok(false)`（幂等清理用）。
-    pub async fn delete(&self, path: &str) -> Result<bool, WebdavError> {
+    /// `DELETE`：删除文件；目标不存在（包括前一次尝试已删成功、响应丢失后重试拿到
+    /// 404）也返回 `Ok(())`，调用方无需区分「删掉了」与「本来就没有」。
+    pub async fn delete(&self, path: &str) -> Result<(), WebdavError> {
         let url = self.request_url(path)?;
-        self.run_with_retry("DELETE", path, None, || async {
+        self.run_with_retry("DELETE", path, None, self.retry, || async {
             let response = self
                 .request_builder(Method::DELETE, url.clone(), self.timeout_for(None))
                 .send()
@@ -674,12 +731,12 @@ impl WebdavClient {
                 .map_err(|source| transport_error("DELETE", path, source))?;
             let status = response.status();
             if status == StatusCode::NOT_FOUND {
-                return Ok(false);
+                return Ok(());
             }
             if let Some(err) = status_error("DELETE", path, status) {
                 return Err(err);
             }
-            Ok(true)
+            Ok(())
         })
         .await
     }
@@ -739,6 +796,7 @@ impl WebdavClient {
         operation: &'static str,
         path: &str,
         bytes: Option<u64>,
+        retry: RetryPolicy,
         mut try_once: F,
     ) -> Result<T, WebdavError>
     where
@@ -768,8 +826,8 @@ impl WebdavClient {
                 };
                 match outcome {
                     Ok(value) => return Ok(value),
-                    Err(err) if attempt < self.retry.max_retries && err.is_retryable() => {
-                        let delay = self.retry.delay(attempt);
+                    Err(err) if attempt < retry.max_retries && err.is_retryable() => {
+                        let delay = retry.delay(attempt);
                         warn!(
                             op = operation,
                             path = %path,
@@ -894,6 +952,9 @@ fn parse_content_range(raw: &str) -> Option<ContentRange> {
         return None;
     }
     let total = parse_total(total)?;
+    if total.is_some_and(|total| end >= total) {
+        return None;
+    }
     Some(ContentRange { start, end, total })
 }
 
@@ -1049,6 +1110,9 @@ mod tests {
         assert_eq!((unknown_total.start, unknown_total.end, unknown_total.total), (0, 4, None));
 
         assert!(parse_content_range("bytes 9-5/10").is_none());
+        assert!(parse_content_range("bytes 0-9/9").is_none());
+        assert!(parse_content_range("bytes 0-10/10").is_none());
+        assert!(parse_content_range("bytes 9-9/10").is_some());
         assert!(parse_content_range("items 0-4/10").is_none());
         assert!(parse_content_range("bytes */10").is_none());
         assert!(parse_content_range("garbage").is_none());

@@ -21,8 +21,8 @@ use base64::engine::general_purpose::STANDARD as BASE64;
 use netdisk_lfs::webdav::{
     GetOutcome, Overwrite, RetryPolicy, WebdavClient, WebdavClientConfig, WebdavError,
 };
-use tokio::io::AsyncReadExt;
-use tokio::net::TcpListener;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
 use tokio::task::JoinHandle;
 
 const USERNAME: &str = "lfs-user";
@@ -110,16 +110,68 @@ impl FakeServer {
     fn requests(&self) -> Vec<Recorded> {
         self.state.seen.lock().expect("读取请求记录").clone()
     }
-
-    fn base_url(&self, base_path: &str) -> String {
-        format!("http://{}{base_path}", self.addr)
-    }
 }
 
 impl Drop for FakeServer {
     fn drop(&mut self) {
         self.handle.abort();
     }
+}
+
+/// 最小原始 TCP 假服务：用于精确制造「声明了长度但响应体中途断开」的故障。
+struct RawServer {
+    addr: SocketAddr,
+    handle: JoinHandle<()>,
+}
+
+impl RawServer {
+    async fn start<F>(handler: F) -> Self
+    where
+        F: Fn(usize, &str) -> Option<Vec<u8>> + Send + Sync + 'static,
+    {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("绑定本地端口");
+        let addr = listener.local_addr().expect("读取本地地址");
+        let handler = Arc::new(handler);
+        let handle = tokio::spawn(async move {
+            let mut attempt = 0usize;
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else { break };
+                attempt += 1;
+                let handler = Arc::clone(&handler);
+                tokio::spawn(async move {
+                    let request = read_request_head(&mut stream).await;
+                    if let Some(response) = handler(attempt, &request) {
+                        let _ = stream.write_all(&response).await;
+                        let _ = stream.flush().await;
+                    }
+                });
+            }
+        });
+        Self { addr, handle }
+    }
+}
+
+impl Drop for RawServer {
+    fn drop(&mut self) {
+        self.handle.abort();
+    }
+}
+
+async fn read_request_head(stream: &mut TcpStream) -> String {
+    let mut buffer = Vec::new();
+    let mut chunk = [0u8; 1024];
+    loop {
+        match stream.read(&mut chunk).await {
+            Ok(0) | Err(_) => break,
+            Ok(read) => {
+                buffer.extend_from_slice(&chunk[..read]);
+                if buffer.windows(4).any(|window| window == b"\r\n\r\n") {
+                    break;
+                }
+            },
+        }
+    }
+    String::from_utf8_lossy(&buffer).into_owned()
 }
 
 fn status_response(status: StatusCode) -> Response {
@@ -144,10 +196,14 @@ fn range_response(content_range: &str, body: Vec<u8>) -> Response {
         .expect("构造 206 响应")
 }
 
-fn client_with(server: &FakeServer, base_path: &str, retry: RetryPolicy) -> WebdavClient {
-    let config =
-        WebdavClientConfig::new(server.base_url(base_path), USERNAME, PASSWORD).with_retry(retry);
+fn client_with_addr(addr: SocketAddr, base_path: &str, retry: RetryPolicy) -> WebdavClient {
+    let config = WebdavClientConfig::new(format!("http://{addr}{base_path}"), USERNAME, PASSWORD)
+        .with_retry(retry);
     WebdavClient::new(config).expect("构造 WebdavClient")
+}
+
+fn client_with(server: &FakeServer, base_path: &str, retry: RetryPolicy) -> WebdavClient {
+    client_with_addr(server.addr, base_path, retry)
 }
 
 fn client_for(server: &FakeServer, base_path: &str) -> WebdavClient {
@@ -340,6 +396,44 @@ async fn given_wrong_content_range_start_when_get_then_fails_without_modifying_d
 }
 
 #[tokio::test]
+async fn given_content_range_end_not_below_total_when_get_then_unexpected() {
+    let server = FakeServer::start(|_| range_response("bytes 5-10/10", b"567890".to_vec())).await;
+    let temp = TempDir::new("bad-range-end");
+    let dest = temp.path().join("object.part");
+    tokio::fs::write(&dest, b"01234").await.expect("写残余内容");
+    let client = client_for(&server, "/dav");
+
+    let err = client
+        .get_file("/objects/obj", &dest, Some(10))
+        .await
+        .expect_err("end 不小于 total 应报错");
+
+    assert!(matches!(err, WebdavError::Unexpected { .. }), "实际错误：{err}");
+    assert!(!err.is_retryable());
+    let content = tokio::fs::read(&dest).await.expect("读取下载结果");
+    assert_eq!(content, b"01234".to_vec());
+    assert_eq!(server.requests().len(), 1);
+}
+
+#[tokio::test]
+async fn given_206_body_shorter_than_content_range_when_get_then_unexpected() {
+    let server = FakeServer::start(|_| range_response("bytes 5-9/10", b"5678".to_vec())).await;
+    let temp = TempDir::new("short-range-body");
+    let dest = temp.path().join("object.part");
+    tokio::fs::write(&dest, b"01234").await.expect("写残余内容");
+    let client = client_for(&server, "/dav");
+
+    let err = client
+        .get_file("/objects/obj", &dest, Some(10))
+        .await
+        .expect_err("响应体短于 Content-Range 应报错");
+
+    assert!(matches!(err, WebdavError::Unexpected { .. }), "实际错误：{err}");
+    assert!(!err.is_retryable());
+    assert_eq!(server.requests().len(), 1);
+}
+
+#[tokio::test]
 async fn given_move_when_target_exists_then_destination_absolute_and_412_not_retried() {
     let server = FakeServer::start(|request| match header(request, "overwrite") {
         Some("F") => status_response(StatusCode::PRECONDITION_FAILED),
@@ -373,6 +467,37 @@ async fn given_move_when_target_exists_then_destination_absolute_and_412_not_ret
 }
 
 #[tokio::test]
+async fn given_move_ambiguous_failure_when_retry_enabled_then_not_retried_or_reported_404() {
+    let attempts = Arc::new(AtomicU32::new(0));
+    let server = FakeServer::start({
+        let attempts = attempts.clone();
+        move |request| {
+            if request.method == "MOVE" {
+                let attempt = attempts.fetch_add(1, Ordering::SeqCst);
+                if attempt == 0 {
+                    status_response(StatusCode::SERVICE_UNAVAILABLE)
+                } else {
+                    status_response(StatusCode::NOT_FOUND)
+                }
+            } else {
+                status_response(StatusCode::BAD_REQUEST)
+            }
+        }
+    })
+    .await;
+    let client = client_with(&server, "/dav", RetryPolicy::new(3, Duration::from_millis(1), 2));
+
+    let err = client
+        .move_path("/tmp/obj", "/objects/obj", Overwrite::Replace)
+        .await
+        .expect_err("首次 503 应直接返回");
+
+    assert!(matches!(err, WebdavError::RetryableStatus { status: 503, .. }), "实际错误：{err}");
+    assert_eq!(attempts.load(Ordering::SeqCst), 1);
+    assert_eq!(server.requests().len(), 1);
+}
+
+#[tokio::test]
 async fn given_mkcol_and_delete_when_called_then_methods_and_targets_are_sent() {
     let server = FakeServer::start(|request| match request.method.as_str() {
         "MKCOL" => status_response(StatusCode::CREATED),
@@ -384,8 +509,8 @@ async fn given_mkcol_and_delete_when_called_then_methods_and_targets_are_sent() 
     let client = client_for(&server, "/dav");
 
     client.mkcol("/objects/aa").await.expect("MKCOL 成功");
-    assert!(client.delete("/objects/aa/oid").await.expect("DELETE 成功"));
-    assert!(!client.delete("/objects/aa/missing").await.expect("DELETE 404 幂等"));
+    client.delete("/objects/aa/oid").await.expect("DELETE 成功");
+    client.delete("/objects/aa/missing").await.expect("DELETE 404 幂等");
 
     let requests = server.requests();
     assert_eq!(requests.len(), 3);
@@ -394,6 +519,28 @@ async fn given_mkcol_and_delete_when_called_then_methods_and_targets_are_sent() 
     assert_eq!(requests[1].method, "DELETE");
     assert_eq!(requests[1].target, "/dav/objects/aa/oid");
     assert_eq!(requests[2].target, "/dav/objects/aa/missing");
+}
+
+#[tokio::test]
+async fn given_delete_retry_hits_404_after_lost_response_then_returns_ok() {
+    let attempts = Arc::new(AtomicU32::new(0));
+    let server = FakeServer::start({
+        let attempts = attempts.clone();
+        move |_| {
+            let attempt = attempts.fetch_add(1, Ordering::SeqCst) + 1;
+            if attempt == 1 {
+                status_response(StatusCode::SERVICE_UNAVAILABLE)
+            } else {
+                status_response(StatusCode::NOT_FOUND)
+            }
+        }
+    })
+    .await;
+    let client = client_with(&server, "/dav", RetryPolicy::new(3, Duration::from_millis(1), 2));
+
+    client.delete("/objects/obj").await.expect("首次已删、重试 404 应视为成功");
+
+    assert_eq!(server.requests().len(), 2);
 }
 
 #[tokio::test]
@@ -520,4 +667,80 @@ async fn given_server_never_responds_when_request_times_out_then_timeout_error()
     handle.abort();
     assert!(matches!(err, WebdavError::Timeout { .. }), "实际错误：{err}");
     assert!(err.is_retryable());
+}
+
+#[tokio::test]
+async fn given_partial_body_failure_when_retried_then_outcome_reports_call_net_stats() {
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let handler_requests = Arc::clone(&requests);
+    let server = RawServer::start(move |attempt, request| {
+        handler_requests.lock().expect("记录请求失败").push(request.to_owned());
+        if attempt == 1 {
+            Some(
+                b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\nConnection: close\r\n\r\n01234".to_vec(),
+            )
+        } else {
+            Some(
+                b"HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 5-9/10\r\nContent-Length: 5\r\nConnection: close\r\n\r\n56789"
+                    .to_vec(),
+            )
+        }
+    })
+    .await;
+    let temp = TempDir::new("retry-stats");
+    let dest = temp.path().join("object.part");
+    let client =
+        client_with_addr(server.addr, "/dav", RetryPolicy::new(3, Duration::from_millis(1), 2));
+
+    let outcome = client.get_file("/objects/obj", &dest, Some(10)).await.expect("重试后成功");
+
+    assert_eq!(
+        outcome,
+        GetOutcome::Downloaded {
+            bytes_written: 10,
+            total_bytes: 10,
+            remote_size: Some(10),
+            resumed: false,
+        }
+    );
+    let content = tokio::fs::read(&dest).await.expect("读取下载结果");
+    assert_eq!(content, b"0123456789".to_vec());
+    let requests = requests.lock().expect("读取请求记录");
+    assert_eq!(requests.len(), 2);
+    assert!(
+        requests[1].to_ascii_lowercase().contains("range: bytes=5-"),
+        "第二次请求应带 Range：{}",
+        requests[1]
+    );
+}
+
+#[tokio::test]
+async fn given_416_after_partial_retry_when_get_then_requested_offset_is_call_start() {
+    let server = RawServer::start(|attempt, _request| {
+        if attempt == 1 {
+            Some(
+                b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\n012".to_vec(),
+            )
+        } else {
+            Some(
+                b"HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */3\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    .to_vec(),
+            )
+        }
+    })
+    .await;
+    let temp = TempDir::new("retry-416");
+    let dest = temp.path().join("object.part");
+    let client =
+        client_with_addr(server.addr, "/dav", RetryPolicy::new(3, Duration::from_millis(1), 2));
+
+    let outcome =
+        client.get_file("/objects/obj", &dest, Some(3)).await.expect("416 应作为结局返回");
+
+    assert_eq!(
+        outcome,
+        GetOutcome::RangeNotSatisfiable { requested_offset: 0, remote_size: Some(3) }
+    );
+    let content = tokio::fs::read(&dest).await.expect("读取下载结果");
+    assert_eq!(content, b"012".to_vec());
 }
