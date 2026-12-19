@@ -8,7 +8,9 @@ use std::path::{Path, PathBuf};
 
 use crate::config::error::ConfigError;
 
-/// `.env` 契约中的四个键，键名语义见 `plans/2026-11-24-execution-plan.md`。
+/// `.env` 契约中的五个键（`BDPAN_BIN`、`NETDISK_LFS_CONFIG`、
+/// `NETDISK_LFS_WEBDAV_PASSWORD`、`NETDISK_LFS_DATA_DIR`、`NETDISK_LFS_ENV`），
+/// 键名语义见 `plans/2026-11-24-execution-plan.md` 与 `.env.example`。
 pub(crate) const BDPAN_BIN: &str = "BDPAN_BIN";
 /// 配置文件路径（TOML）的变量名：`--config` 未给出时的来源。
 pub const NETDISK_LFS_CONFIG: &str = "NETDISK_LFS_CONFIG";
@@ -24,7 +26,8 @@ pub struct EnvSource {
 }
 
 impl EnvSource {
-    /// 读取进程环境，并用 `dotenv_path` 中缺失的键补齐；`.env` 不存在不算错误。
+    /// 读取进程环境，并用 `dotenv_path` 中缺失或进程环境为空值的键补齐；
+    /// `.env` 不存在不算错误。
     ///
     /// `dotenv_path` 按原样读取（通常是工作目录下的 `.env`），不向父目录回溯。
     ///
@@ -32,12 +35,10 @@ impl EnvSource {
     pub fn load(dotenv_path: &Path) -> Result<Self, ConfigError> {
         // 跳过非 UTF-8 的环境变量：vars() 遇到它们会 panic，而本模块
         // 只消费少量 ASCII 键，忽略个别异常项比未类型化的启动崩溃更可接受。
-        let mut vars: HashMap<String, String> = std::env::vars_os()
+        let process_vars: HashMap<String, String> = std::env::vars_os()
             .filter_map(|(key, value)| Some((key.into_string().ok()?, value.into_string().ok()?)))
             .collect();
-        for (key, value) in read_dotenv(dotenv_path)? {
-            vars.entry(key).or_insert(value);
-        }
+        let vars = merge_env(process_vars, read_dotenv(dotenv_path)?);
         Ok(Self { vars })
     }
 
@@ -61,6 +62,22 @@ impl EnvSource {
     pub fn path(&self, key: &str) -> Option<PathBuf> {
         self.get(key).map(PathBuf::from)
     }
+}
+
+/// 合并进程环境与 `.env` 条目：进程环境的非空值优先，空值按未设置处理并由 `.env` 补齐。
+fn merge_env(
+    mut process: HashMap<String, String>,
+    dotenv: Vec<(String, String)>,
+) -> HashMap<String, String> {
+    for (key, value) in dotenv {
+        match process.get(&key) {
+            Some(existing) if !existing.is_empty() => {},
+            _ => {
+                process.insert(key, value);
+            },
+        }
+    }
+    process
 }
 
 /// 解析 `.env` 文件；文件不存在时返回空列表。
@@ -87,9 +104,11 @@ fn read_dotenv(path: &Path) -> Result<Vec<(String, String)>, ConfigError> {
 
 #[cfg(test)]
 mod tests {
-    use super::{EnvSource, NETDISK_LFS_DATA_DIR};
+    use super::{EnvSource, NETDISK_LFS_DATA_DIR, merge_env};
     use crate::config::error::ConfigError;
     use crate::test_support::TempDir;
+
+    use std::collections::HashMap;
 
     #[test]
     fn given_dotenv_with_comments_and_quotes_when_load_then_values_are_trimmed() {
@@ -154,5 +173,23 @@ mod tests {
 
         assert_eq!(env.get(NETDISK_LFS_DATA_DIR), None);
         assert_eq!(env.path(NETDISK_LFS_DATA_DIR), None);
+    }
+
+    /// 进程环境中的空值按未设置处理，不能遮住 `.env` 中的非空值。
+    #[test]
+    fn given_empty_process_value_and_dotenv_value_when_merged_then_dotenv_fills() {
+        let process = HashMap::from([
+            ("NETDISK_LFS_TEST_EMPTY".to_owned(), String::new()),
+            ("PATH".to_owned(), "/usr/bin".to_owned()),
+        ]);
+        let dotenv = vec![
+            ("NETDISK_LFS_TEST_EMPTY".to_owned(), "from-dotenv".to_owned()),
+            ("PATH".to_owned(), "/dotenv".to_owned()),
+        ];
+
+        let merged = merge_env(process, dotenv);
+
+        assert_eq!(merged.get("NETDISK_LFS_TEST_EMPTY").map(String::as_str), Some("from-dotenv"));
+        assert_eq!(merged.get("PATH").map(String::as_str), Some("/usr/bin"));
     }
 }

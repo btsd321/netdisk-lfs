@@ -14,6 +14,9 @@ use netdisk_lfs::{
     Config, EnvSource, NETDISK_LFS_WEBDAV_PASSWORD, RegistrationPolicy, Role, StorageBackend,
 };
 
+use crate::common::TempDir;
+
+/// 仓库内 `config.toml.example` 的绝对路径。
 fn example_path() -> std::path::PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("config.toml.example")
 }
@@ -35,14 +38,8 @@ fn given_shipped_example_when_loaded_then_valid_and_deploy_shaped() {
     assert_eq!(config.storage.backend, StorageBackend::Webdav, "示例默认 webdav 后端");
     assert_eq!(config.storage.max_object_bytes, 0, "0 = 不限制单对象大小");
     assert_eq!(config.storage.chunk_size_bytes, 2_147_483_648, "默认分片阈值 2 GiB");
-    let bdpan = config.storage.bdpan.as_ref().expect("示例保留 [storage.bdpan] 以便切换");
-    assert_eq!(bdpan.objects_root, "/apps/bdpan/lfs");
-    assert_eq!(bdpan.tmp_root, "/apps/bdpan/lfs/tmp");
-    assert_eq!(bdpan.bdpan_bin, Path::new("/home/lixinlong/.local/bin/bdpan"));
-    assert_eq!(bdpan.max_bdpan_procs, 4);
-    assert_eq!(bdpan.bdpan_timeout_secs, 300, "非传输/启动宽限 5 分钟");
-    assert_eq!(bdpan.bdpan_min_throughput_bytes_per_sec, 102_400, "传输按 100 KiB/s 下限推导超时");
-    let webdav = config.storage.webdav.as_ref().expect("示例包含 [storage.webdav]");
+    assert!(config.storage.bdpan.is_none(), "非活动 bdpan 段不应构造成完整配置");
+    let webdav = config.storage.webdav.as_ref().expect("活动 webdav 段应被解析");
     assert_eq!(webdav.url, "http://127.0.0.1:5244/dav");
     assert_eq!(webdav.username, "netdisk-lfs");
     assert_eq!(webdav.password, "example-webdav-password", "口令来自环境变量");
@@ -67,6 +64,55 @@ fn given_shipped_example_when_loaded_then_valid_and_deploy_shaped() {
     assert_eq!(config.auth.users.len(), 2, "示例给一个读写、一个只读账号");
     assert_eq!(config.auth.users["maintainer"].role, Role::Readwrite);
     assert_eq!(config.auth.users["reader"].role, Role::Readonly);
+}
+
+/// 示例文件必须保留两段配置且 WebDAV 口令留空，防止真实口令误入库。
+#[test]
+fn given_shipped_example_when_read_raw_then_sections_present_and_password_empty() {
+    let raw = std::fs::read_to_string(example_path()).expect("读取 config.toml.example");
+    let parsed: toml::Value = toml::from_str(&raw).expect("示例应是合法 TOML");
+
+    assert!(parsed["storage"]["bdpan"].is_table(), "示例应保留 [storage.bdpan] 以便切换");
+    assert!(parsed["storage"]["webdav"].is_table(), "示例应包含 [storage.webdav]");
+    assert_eq!(
+        parsed["storage"]["webdav"]["password"].as_str(),
+        Some(""),
+        "入库示例的 password 必须为空字符串，真实口令走环境变量"
+    );
+}
+
+/// 默认 webdav 后端在没有任何 WebDAV 口令来源时应拒绝启动并提示环境变量。
+#[test]
+fn given_shipped_example_without_password_when_loaded_then_rejected() {
+    let err = Config::load_with(&example_path(), &EnvSource::from_pairs(&[]))
+        .expect_err("默认 webdav 缺口令时应报错");
+    let message = err.to_string();
+
+    assert!(message.contains("storage.webdav.password"), "实际错误：{message}");
+    assert!(message.contains("NETDISK_LFS_WEBDAV_PASSWORD"), "实际错误：{message}");
+}
+
+/// 示例切换为 backend = "bdpan" 且不设 WebDAV 口令环境变量时仍可加载。
+#[test]
+fn given_shipped_example_switched_to_bdpan_when_loaded_then_webdav_password_not_required() {
+    let raw = std::fs::read_to_string(example_path()).expect("读取 config.toml.example");
+    let switched = raw.replace("backend = \"webdav\"", "backend = \"bdpan\"");
+    assert_ne!(switched, raw, "示例应包含 backend = \"webdav\" 行");
+    let dir = TempDir::new("netdisk-lfs-config-example-bdpan");
+    let path = dir.write("config.toml", &switched);
+
+    let config = Config::load_with(&path, &EnvSource::from_pairs(&[]))
+        .expect("切换 bdpan 后不要求 webdav 口令");
+
+    assert_eq!(config.storage.backend, StorageBackend::Bdpan);
+    assert!(config.storage.webdav.is_none(), "非活动 webdav 段不应构造成完整配置");
+    let bdpan = config.storage.bdpan.as_ref().expect("活动 bdpan 段应被解析");
+    assert_eq!(bdpan.objects_root, "/apps/bdpan/lfs");
+    assert_eq!(bdpan.tmp_root, "/apps/bdpan/lfs/tmp");
+    assert_eq!(bdpan.bdpan_bin, Path::new("/home/lixinlong/.local/bin/bdpan"));
+    assert_eq!(bdpan.max_bdpan_procs, 4);
+    assert_eq!(bdpan.bdpan_timeout_secs, 300, "非传输/启动宽限 5 分钟");
+    assert_eq!(bdpan.bdpan_min_throughput_bytes_per_sec, 102_400, "传输按 100 KiB/s 下限推导超时");
 }
 
 /// 示例里的口令哈希必须是 64 个十六进制字符的 sha256 占位串。

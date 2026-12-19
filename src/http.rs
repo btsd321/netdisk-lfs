@@ -601,7 +601,7 @@ mod tests {
         AccountsConfig, AuthConfig, BdpanConfig, CacheConfig, Config, RuntimeEnv, ServerConfig,
         StorageBackend, StorageConfig,
     };
-    use crate::store::Oid;
+    use crate::store::{DEFAULT_CHUNK_SIZE_BYTES, Oid};
     use axum::http::{HeaderMap, HeaderName, HeaderValue};
 
     /// 构造测试用配置：存储段沿用 bdpan 占位配置，仅验证 HTTP 层行为。
@@ -614,7 +614,7 @@ mod tests {
             storage: StorageConfig {
                 backend: StorageBackend::Bdpan,
                 max_object_bytes: 1024,
-                chunk_size_bytes: 2_147_483_648,
+                chunk_size_bytes: DEFAULT_CHUNK_SIZE_BYTES,
                 bdpan: Some(BdpanConfig {
                     objects_root: "/apps/bdpan/lfs".to_owned(),
                     tmp_root: "/apps/bdpan/lfs/tmp".to_owned(),

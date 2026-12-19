@@ -23,9 +23,9 @@ use axum::http::{HeaderMap, HeaderValue, Method, Request, StatusCode};
 use http_body_util::BodyExt;
 use netdisk_lfs::store::StoreFuture;
 use netdisk_lfs::{
-    AccountsConfig, AppState, AuthConfig, BdpanConfig, Cache, CacheConfig, Config, FakeStore,
-    ObjectMeta, ObjectStore, Oid, Quota, Role, RuntimeEnv, ServerConfig, StorageBackend,
-    StorageConfig, StoreError, UserConfig, router, transient_dir,
+    AccountsConfig, AppState, AuthConfig, BdpanConfig, Cache, CacheConfig, Config,
+    DEFAULT_CHUNK_SIZE_BYTES, FakeStore, ObjectMeta, ObjectStore, Oid, Quota, Role, RuntimeEnv,
+    ServerConfig, StorageBackend, StorageConfig, StoreError, UserConfig, router, transient_dir,
 };
 use tower::ServiceExt;
 
@@ -186,7 +186,7 @@ fn test_config(data_dir: &Path, cache_max_bytes: u64) -> Config {
         storage: StorageConfig {
             backend: StorageBackend::Bdpan,
             max_object_bytes: MAX_OBJECT_BYTES,
-            chunk_size_bytes: 2_147_483_648,
+            chunk_size_bytes: DEFAULT_CHUNK_SIZE_BYTES,
             bdpan: Some(BdpanConfig {
                 objects_root: "/apps/bdpan/lfs".to_owned(),
                 tmp_root: "/apps/bdpan/lfs/tmp".to_owned(),

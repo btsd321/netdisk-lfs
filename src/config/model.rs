@@ -70,16 +70,16 @@ impl fmt::Display for StorageBackend {
 pub struct StorageConfig {
     /// 选用的存储后端；缺省 `webdav`。
     pub backend: StorageBackend,
-    /// 单对象上限（字节）；`0` 表示不限制（推荐——实际大小只受后端与本地磁盘约束）。
+    /// 单对象上限（字节）；缺省 `0` 表示不限制（推荐——实际大小只受后端与本地磁盘约束）。
     ///
     /// 非 0 时超限在 batch 与 PUT 两处都直接拒绝（422）；大于分片阈值的对象仍会
     /// 分片存储，单对象上限限制的是逻辑对象总大小。
     pub max_object_bytes: u64,
     /// 分片阈值（字节）：逻辑对象大小超过该值时进入分片布局；默认 2 GiB。
     pub chunk_size_bytes: u64,
-    /// `[storage.bdpan]` 段；仅在配置提供该段时存在。
+    /// 活动后端为 `bdpan` 时解析出的 `[storage.bdpan]` 段；否则为 `None`。
     pub bdpan: Option<BdpanConfig>,
-    /// `[storage.webdav]` 段；仅在配置提供该段时存在。
+    /// 活动后端为 `webdav` 时解析出的 `[storage.webdav]` 段；否则为 `None`。
     pub webdav: Option<WebdavConfig>,
 }
 

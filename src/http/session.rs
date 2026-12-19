@@ -431,6 +431,7 @@ mod tests {
         AccountsConfig, AuthConfig, BdpanConfig, CacheConfig, Config, RuntimeEnv, ServerConfig,
         StorageBackend, StorageConfig,
     };
+    use crate::store::DEFAULT_CHUNK_SIZE_BYTES;
 
     /// 构造测试用会话配置：存储段沿用 bdpan 占位配置，仅验证会话逻辑。
     fn test_config(public_base: &str, trust_proxy: bool) -> Config {
@@ -442,7 +443,7 @@ mod tests {
             storage: StorageConfig {
                 backend: StorageBackend::Bdpan,
                 max_object_bytes: 1024,
-                chunk_size_bytes: 2_147_483_648,
+                chunk_size_bytes: DEFAULT_CHUNK_SIZE_BYTES,
                 bdpan: Some(BdpanConfig {
                     objects_root: "/apps/bdpan/lfs".to_owned(),
                     tmp_root: "/apps/bdpan/lfs/tmp".to_owned(),

@@ -19,8 +19,8 @@ use axum::http::{HeaderMap, Method, Request, StatusCode, header};
 use http_body_util::BodyExt;
 use netdisk_lfs::{
     AccountError, AccountsConfig, AppState, AuthConfig, BdpanConfig, CacheConfig, Config,
-    FakeStore, ObjectStore, Role, RuntimeEnv, ServerConfig, StorageBackend, StorageConfig,
-    UserConfig, UserStatus, UserStore, hash_password, router,
+    DEFAULT_CHUNK_SIZE_BYTES, FakeStore, ObjectStore, Role, RuntimeEnv, ServerConfig,
+    StorageBackend, StorageConfig, UserConfig, UserStatus, UserStore, hash_password, router,
 };
 use serde_json::{Value, json};
 use tower::ServiceExt;
@@ -150,7 +150,7 @@ fn base_config(db: PathBuf) -> Config {
         storage: StorageConfig {
             backend: StorageBackend::Bdpan,
             max_object_bytes: 0,
-            chunk_size_bytes: 2_147_483_648,
+            chunk_size_bytes: DEFAULT_CHUNK_SIZE_BYTES,
             bdpan: Some(BdpanConfig {
                 objects_root: "/apps/bdpan/lfs".to_owned(),
                 tmp_root: "/apps/bdpan/lfs/tmp".to_owned(),

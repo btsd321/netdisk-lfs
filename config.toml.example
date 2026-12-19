@@ -29,21 +29,21 @@ public_base = ""
 
 [storage]
 # 存储后端：webdav（默认）| bdpan。切换只改这一行；两个后端 section 可同时保留，
-# 便于回滚，且两个 section 只要出现都会被解析与校验。
+# 便于切换/回滚，但只解析、校验当前 backend 对应的 section，非活动段不生效。
 backend = "webdav"
-# 单对象上限（字节）：0 = 不限制（推荐）。逻辑对象总大小可超过网盘单文件上限，
-# 因为超过 chunk_size_bytes 的对象会分片存储；非 0 时超限在 batch 与 PUT 两处
-# 都直接拒绝（422）。
+# 单对象上限（字节）：默认 0 = 不限制（推荐）。逻辑对象总大小可超过网盘单文件
+# 上限，因为超过 chunk_size_bytes 的对象会分片存储；非 0 时超限在 batch 与 PUT
+# 两处都直接拒绝（422）。
 max_object_bytes = 0
 # 分片阈值（字节）：默认 2 GiB；必须 > 0 且不超过 32 GiB。超过该值的逻辑对象按
 # 固定大小分片，清单记录每片大小与哈希；分片共用内容寻址，可从任一种后端读取。
-# 分片过小会让单对象分片数触及 1 MiB 清单上限而拒绝上传（默认值可容纳约 20 TiB）。
+# 分片过小会让单对象分片数触及 1 MiB 清单上限而拒绝上传（默认值保守约 16 TiB）。
 chunk_size_bytes = 2147483648
 #
 # 旧版（0.x）扁平 storage 字段（objects_root/tmp_root/bdpan_bin/max_bdpan_procs/
 # bdpan_timeout_secs/bdpan_min_throughput_bytes_per_sec 直接写在 [storage] 下）已
-# 移除，启动时会报错并提示迁移：把 bdpan 参数原样搬到 [storage.bdpan]，新增
-# [storage.webdav]，并在 [storage] 选择 backend。
+# 移除，启动时会报错并提示迁移：把 bdpan 参数原样搬到 [storage.bdpan]，在
+# [storage] 选择 backend（默认 webdav 时还需 [storage.webdav]）。
 
 [storage.bdpan]
 # 以下仅在 backend = "bdpan" 时必需；默认 webdav 部署可保留本段以便切换。
@@ -81,7 +81,9 @@ username = "netdisk-lfs"
 # EnvironmentFile）；两种来源都空时启动报错。口令不会进入日志或错误。
 password = ""
 # 账号根内路径：/ 表示账号根（对象落在账号根 /objects/...）。专用 OpenList 用户
-# base_path = /bdpan/lfs 时，这里 / 对应网盘侧 /bdpan/lfs。
+# base_path = /bdpan/lfs、且 OpenList 把挂载 /bdpan 映射到网盘根 /apps/bdpan 时，
+# 这里 / 对应 OpenList 的 /bdpan/lfs，即网盘侧 /apps/bdpan/lfs；tmp_root = /tmp
+# 对应网盘侧 /apps/bdpan/lfs/tmp。
 objects_root = "/"
 # 上传中转目录：必须是 objects_root 的严格子目录。
 tmp_root = "/tmp"

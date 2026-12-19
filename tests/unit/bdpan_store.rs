@@ -1,9 +1,10 @@
 //! `BdpanClient` / `BdpanStore` 的集成测试。
 //!
-//! bin 一律指向 `tests/common/fixtures/bdpan` 桩脚本，桩把远端 `/apps/bdpan/...`
-//! 映射到临时目录——任何用例都不可能碰到真实网盘。故障注入也由桩的环境变量开关
-//! 驱动，且只通过 `BdpanClientConfig::with_env` 传给子进程，不改本进程环境
-//! （并行测试里那是全局竞态）。
+//! 会启动子进程的用例把 bin 指向 `tests/common/fixtures/bdpan` 桩脚本，桩把远端
+//! `/apps/bdpan/...` 映射到临时目录——任何用例都不可能碰到真实网盘。故障注入也由
+//! 桩的环境变量开关驱动，且只通过 `BdpanClientConfig::with_env` 传给子进程，不改
+//! 本进程环境（并行测试里那是全局竞态）。仅构造 `BdpanStore`、不启动子进程的用例
+//! 使用不会执行的占位路径。
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -24,13 +25,12 @@ struct Fixture {
     bdpan: FakeBdpan,
 }
 
-/// 兼容入口 `BdpanStore::from_storage` 应读取嵌套 bdpan 段与 `chunk_size_bytes`。
-#[test]
-fn given_nested_storage_config_when_bdpan_store_from_storage_then_chunk_size_applied() {
-    let storage = StorageConfig {
+/// 构造测试用存储配置：`[storage.bdpan]` 指向占位可执行文件，并指定分片阈值。
+fn bdpan_storage_config(chunk_size_bytes: u64) -> StorageConfig {
+    StorageConfig {
         backend: StorageBackend::Bdpan,
         max_object_bytes: 0,
-        chunk_size_bytes: 4096,
+        chunk_size_bytes,
         bdpan: Some(BdpanConfig {
             objects_root: REMOTE_OBJECTS_ROOT.to_owned(),
             tmp_root: REMOTE_TMP_ROOT.to_owned(),
@@ -40,7 +40,13 @@ fn given_nested_storage_config_when_bdpan_store_from_storage_then_chunk_size_app
             bdpan_min_throughput_bytes_per_sec: 102_400,
         }),
         webdav: None,
-    };
+    }
+}
+
+/// 兼容入口 `BdpanStore::from_storage` 应读取嵌套 bdpan 段与 `chunk_size_bytes`。
+#[test]
+fn given_nested_storage_config_when_bdpan_store_from_storage_then_chunk_size_applied() {
+    let storage = bdpan_storage_config(4096);
 
     let store = BdpanStore::from_storage(&storage).expect("嵌套 bdpan 配置应可构造");
 
@@ -50,26 +56,24 @@ fn given_nested_storage_config_when_bdpan_store_from_storage_then_chunk_size_app
 /// 缺少 `[storage.bdpan]` 时兼容入口返回配置错误而不是 panic。
 #[test]
 fn given_storage_without_bdpan_section_when_bdpan_store_from_storage_then_config_error() {
-    let mut storage = StorageConfig {
-        backend: StorageBackend::Bdpan,
-        max_object_bytes: 0,
-        chunk_size_bytes: 4096,
-        bdpan: Some(BdpanConfig {
-            objects_root: REMOTE_OBJECTS_ROOT.to_owned(),
-            tmp_root: REMOTE_TMP_ROOT.to_owned(),
-            bdpan_bin: PathBuf::from("/nonexistent/bdpan"),
-            max_bdpan_procs: 1,
-            bdpan_timeout_secs: 300,
-            bdpan_min_throughput_bytes_per_sec: 102_400,
-        }),
-        webdav: None,
-    };
+    let mut storage = bdpan_storage_config(4096);
     storage.bdpan = None;
 
     let err = BdpanStore::from_storage(&storage).expect_err("缺少 bdpan 段应报错");
 
     assert!(matches!(err, ConfigError::Invalid(_)), "实际错误：{err}");
     assert!(err.to_string().contains("[storage.bdpan]"), "实际错误：{err}");
+}
+
+/// `chunk_size_bytes = 0` 时兼容入口返回包含字段名的配置错误。
+#[test]
+fn given_zero_chunk_size_when_bdpan_store_from_storage_then_config_error() {
+    let storage = bdpan_storage_config(0);
+
+    let err = BdpanStore::from_storage(&storage).expect_err("0 分片阈值应报错");
+
+    assert!(matches!(err, ConfigError::Invalid(_)), "实际错误：{err}");
+    assert!(err.to_string().contains("chunk_size_bytes"), "实际错误：{err}");
 }
 
 impl Fixture {

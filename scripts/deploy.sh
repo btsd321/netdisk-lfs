@@ -10,7 +10,7 @@
 # 运行身份：$SUDO_USER（不允许 root）。SKIP_BUILD=1 复用已有 release 二进制；
 # SKIP_SYSTEMD=1 只落文件不碰 systemd（自测用，需同时覆盖四个路径变量到可写目录）。
 #
-# 相关文档：docs/deploy.md（首次 bdpan 登录、Caddy 反代、排障）。
+# 相关文档：docs/deploy.md（OpenList WebDAV、bdpan 登录、Caddy 反代、排障）。
 
 set -euo pipefail
 
@@ -45,6 +45,9 @@ usage() {
 
 行为：
   - 已存在的 CONFIG_DIR/config.toml 不会被覆盖，只校正属主并检查 bdpan 路径；
+  - backend=webdav 时确保 WebDAV 口令可用：已有 webdav.env 或 TOML password
+    则保留；否则从 NETDISK_LFS_WEBDAV_PASSWORD 生成 0600 的 webdav.env，缺失则失败；
+  - backend=bdpan 时不要求 webdav.env；
   - 二进制、unit 每次刷新；服务用 enable + restart 生效（可当升级用）；
   - 构建以调用者身份执行（避免 root 污染 target/），安装以 root 执行。
 
@@ -74,6 +77,16 @@ has_bad_segments() {
 under_root() {
   local path="$1" root="$2"
   [[ "$path" == "$root" || "$path" == "$root/"* ]]
+}
+
+# 读取 config.toml 的 [storage].backend；找不到时返回空串，由调用方按缺省 webdav 处理。
+read_config_backend() {
+  sed -n 's/^[[:space:]]*backend[[:space:]]*=[[:space:]]*"\([^"]*\)".*$/\1/p' "$1" | head -n1
+}
+
+# 读取 config.toml 的 [storage.webdav].password 原值；为空表示未配置（不打印/记录）。
+read_webdav_password() {
+  sed -n 's/^[[:space:]]*password[[:space:]]*=[[:space:]]*"\([^"]*\)".*$/\1/p' "$1" | head -n1
 }
 
 # 校验一个可写路径：必须是绝对路径、没有坏段、且落在允许的根之下、且不等于根本身。
@@ -136,6 +149,8 @@ PREFIX="$(normalize_path "$PREFIX")"
 CONFIG_DIR="$(normalize_path "$CONFIG_DIR")"
 DATA_DIR="$(normalize_path "$DATA_DIR")"
 UNIT_DIR="$(normalize_path "$UNIT_DIR")"
+CONFIG_FILE="$CONFIG_DIR/config.toml"
+WEBDAV_ENV_FILE="$CONFIG_DIR/webdav.env"
 
 require_under PREFIX "$PREFIX" /opt /usr/local /tmp
 require_under CONFIG_DIR "$CONFIG_DIR" /etc /tmp
@@ -167,9 +182,32 @@ if [[ "$(id -u)" -ne 0 ]]; then
   done
 fi
 
-if [[ ! -x "$BDPAN_BIN" ]]; then
-  warn "找不到 $BDPAN_BIN（服务运行时会用它；先按 docs/deploy.md 第 2 节安装并登录 bdpan）"
+# WebDAV 口令预检：读取已存在配置或即将生成的示例配置，避免安装成必然启动失败。
+# 不写文件、不打印口令；真正写入 webdav.env 在配置目录创建之后。
+PREFLIGHT_CONFIG="$REPO_ROOT/config.toml.example"
+if [[ -f "$CONFIG_FILE" ]]; then
+  PREFLIGHT_CONFIG="$CONFIG_FILE"
 fi
+PREFLIGHT_BACKEND="$(read_config_backend "$PREFLIGHT_CONFIG")"
+PREFLIGHT_BACKEND="${PREFLIGHT_BACKEND:-webdav}"
+case "$PREFLIGHT_BACKEND" in
+  webdav)
+    PREFLIGHT_PASSWORD="$(read_webdav_password "$PREFLIGHT_CONFIG")"
+    if [[ ! -f "$WEBDAV_ENV_FILE" && -z "$PREFLIGHT_PASSWORD" ]]; then
+      if [[ -z "${NETDISK_LFS_WEBDAV_PASSWORD:-}" ]]; then
+        die "配置使用 webdav 后端但缺少 WebDAV 口令：请先在 $WEBDAV_ENV_FILE 写入 NETDISK_LFS_WEBDAV_PASSWORD=...（权限 600），或在 $CONFIG_FILE 的 [storage.webdav] password 填非空值，或部署前导出 NETDISK_LFS_WEBDAV_PASSWORD 后重跑"
+      fi
+      if [[ "$NETDISK_LFS_WEBDAV_PASSWORD" == *$'\n'* ]]; then
+        die "NETDISK_LFS_WEBDAV_PASSWORD 不能包含换行"
+      fi
+    fi
+    ;;
+  bdpan)
+    ;;
+  *)
+    die "配置里的 backend=$PREFLIGHT_BACKEND 不受支持（只能是 webdav 或 bdpan）：$PREFLIGHT_CONFIG"
+    ;;
+esac
 
 info "安装根：$PREFIX"
 info "配置目录：$CONFIG_DIR"
@@ -215,7 +253,6 @@ if [[ "$(id -u)" -eq 0 ]]; then
   chown "root:$SERVICE_GROUP" "$CONFIG_DIR"
 fi
 
-CONFIG_FILE="$CONFIG_DIR/config.toml"
 if [[ -f "$CONFIG_FILE" ]]; then
   info "配置已存在，保持内容不动：$CONFIG_FILE"
   if [[ "$(id -u)" -eq 0 ]]; then
@@ -245,6 +282,40 @@ else
   fi
 fi
 
+configured_backend="$(read_config_backend "$CONFIG_FILE")"
+configured_backend="${configured_backend:-webdav}"
+case "$configured_backend" in
+  webdav|bdpan)
+    ;;
+  *)
+    die "配置里的 backend=$configured_backend 不受支持（只能是 webdav 或 bdpan）：$CONFIG_FILE"
+    ;;
+esac
+info "存储后端：$configured_backend"
+
+if [[ "$configured_backend" == "webdav" ]]; then
+  configured_webdav_password="$(read_webdav_password "$CONFIG_FILE")"
+  if [[ -f "$WEBDAV_ENV_FILE" ]]; then
+    info "已有 WebDAV 口令文件，保持不动：$WEBDAV_ENV_FILE"
+  elif [[ -n "$configured_webdav_password" ]]; then
+    info "配置已包含 [storage.webdav] password，保留现有配置：$CONFIG_FILE"
+  elif [[ -n "${NETDISK_LFS_WEBDAV_PASSWORD:-}" ]]; then
+    info "生成 WebDAV 口令文件：$WEBDAV_ENV_FILE（0600）"
+    (
+      umask 077
+      printf 'NETDISK_LFS_WEBDAV_PASSWORD=%s\n' "$NETDISK_LFS_WEBDAV_PASSWORD" > "$WEBDAV_ENV_FILE"
+    )
+    chmod 0600 "$WEBDAV_ENV_FILE"
+    if [[ "$(id -u)" -eq 0 ]]; then
+      chown "$SERVICE_USER:$SERVICE_GROUP" "$WEBDAV_ENV_FILE"
+    fi
+  else
+    die "配置 backend=webdav 但缺少 WebDAV 口令：请创建 $WEBDAV_ENV_FILE（0600，内容 NETDISK_LFS_WEBDAV_PASSWORD=...），或在 $CONFIG_FILE 的 [storage.webdav] password 填非空值，或部署前导出 NETDISK_LFS_WEBDAV_PASSWORD 后重跑"
+  fi
+elif [[ ! -x "$BDPAN_BIN" ]]; then
+  warn "找不到 $BDPAN_BIN（bdpan 后端运行时会用它；先按 docs/deploy.md 第 2 节安装并登录 bdpan）"
+fi
+
 # ---------------------------------------------------------------- systemd unit
 info "渲染 systemd unit：$UNIT_DIR/$UNIT_NAME"
 UNIT_TMP="$(mktemp)"
@@ -257,6 +328,7 @@ sed -i "s|^Group=.*|Group=${SERVICE_GROUP}|" "$UNIT_TMP"
 sed -i "s|^WorkingDirectory=.*|WorkingDirectory=${DATA_DIR}|" "$UNIT_TMP"
 sed -i "s|^Environment=NETDISK_LFS_DATA_DIR=.*|Environment=NETDISK_LFS_DATA_DIR=${DATA_DIR}|" "$UNIT_TMP"
 sed -i "s|^Environment=PATH=.*|Environment=PATH=${BDPAN_DIR}:/usr/local/bin:/usr/bin:/bin|" "$UNIT_TMP"
+sed -i "s|^EnvironmentFile=.*|EnvironmentFile=-${CONFIG_DIR}/webdav.env|" "$UNIT_TMP"
 sed -i "s|^ReadWritePaths=.*|ReadWritePaths=${DATA_DIR}|" "$UNIT_TMP"
 sed -i "s|^Documentation=file:.*|Documentation=file:${PREFIX}/share/deploy.md|" "$UNIT_TMP"
 
@@ -274,6 +346,7 @@ grep -q "^Group=${SERVICE_GROUP}$" "$UNIT_TMP" || die "unit 渲染失败：Group
 grep -q "^WorkingDirectory=${DATA_DIR}$" "$UNIT_TMP" || die "unit 渲染失败：WorkingDirectory"
 grep -q "^Environment=NETDISK_LFS_DATA_DIR=${DATA_DIR}$" "$UNIT_TMP" || die "unit 渲染失败：NETDISK_LFS_DATA_DIR"
 grep -q "^Environment=PATH=${BDPAN_DIR}:" "$UNIT_TMP" || die "unit 渲染失败：PATH"
+grep -q "^EnvironmentFile=-${CONFIG_DIR}/webdav.env$" "$UNIT_TMP" || die "unit 渲染失败：EnvironmentFile"
 grep -q "^ReadWritePaths=${DATA_DIR}$" "$UNIT_TMP" || die "unit 渲染失败：ReadWritePaths"
 grep -q "^Documentation=file:${PREFIX}/share/deploy.md$" "$UNIT_TMP" || die "unit 渲染失败：Documentation"
 
@@ -305,9 +378,11 @@ else
 fi
 
 # ---------------------------------------------------------------- 收尾提示
-cat <<EOF
+if [[ "$configured_backend" == "bdpan" ]]; then
+  cat <<EOF
 
 [deploy] 部署完成（服务管理失败时见上方警告）。
+当前存储后端：bdpan
 后续必做（本脚本不会替你做）：
   1. 编辑配置，把占位口令哈希换成真实值：
        sudoedit $CONFIG_FILE
@@ -322,6 +397,29 @@ cat <<EOF
 
 卸载：sudo "$SCRIPT_DIR/uninstall.sh"（默认保留配置与数据，--purge 才删除）
 EOF
+else
+  cat <<EOF
+
+[deploy] 部署完成（服务管理失败时见上方警告）。
+当前存储后端：webdav
+后续必做（本脚本不会替你做）：
+  1. 编辑配置，把占位口令哈希换成真实值：
+       sudoedit $CONFIG_FILE
+       # 生成哈希：printf '%s' '<口令>' | sha256sum   （取 64 位十六进制，别加换行）
+     改完重启：sudo systemctl restart $UNIT_NAME
+  2. 准备 OpenList WebDAV：
+       - 专用用户建议 base_path=/bdpan/lfs，授予 WebDAV 读取/管理及文件写、移动、删除权限；
+       - WebDAV 口令放 $WEBDAV_ENV_FILE（权限 600，内容 NETDISK_LFS_WEBDAV_PASSWORD=...），
+         或写入 $CONFIG_FILE 的 [storage.webdav] password；
+       - 默认 webdav 后端不需要执行 bdpan login。
+  3. 探活与观测：
+       curl -s http://127.0.0.1:9001/healthz
+       curl -s http://127.0.0.1:9001/metrics
+  4. 对外暴露走 Caddy 反代（不要直连公网），见 $PREFIX/share/deploy.md
+
+卸载：sudo "$SCRIPT_DIR/uninstall.sh"（默认保留配置与数据，--purge 才删除）
+EOF
+fi
 
 if [[ "$DEPLOY_FAILED" != "0" ]]; then
   exit 1

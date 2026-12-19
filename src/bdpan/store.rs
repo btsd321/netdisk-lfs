@@ -12,8 +12,8 @@ use crate::store::{CasStore, ChunkSizeError, ObjectMeta, ObjectStore, Oid, Quota
 
 /// 网盘后端实现的 [`ObjectStore`]。
 ///
-/// 构造时不做任何 IO：`bdpan` 只在第一次操作时才会被调用，所以构造失败的可能性都
-/// 留在真实调用点上（B4 可以在启动时跑一次 `whoami` 提前发现）。
+/// 构造时不访问 `bdpan`：子进程只在第一次操作时才会被调用；[`Self::from_storage`]
+/// 只做配置形态校验，可能在构造期返回 [`ConfigError`]。
 #[derive(Debug)]
 pub struct BdpanStore {
     inner: CasStore<BdpanBlobStore>,

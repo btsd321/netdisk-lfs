@@ -160,7 +160,7 @@ async fn receive(
         // `max_object_bytes = 0` 表示不限制，只受磁盘与网盘约束。
         if max_object_bytes > 0 && received > max_object_bytes {
             return Err(ApiError::Unprocessable(format!(
-                "对象超过单文件上限 {max_object_bytes} 字节"
+                "对象超过单对象上限 {max_object_bytes} 字节"
             )));
         }
         hasher.update(&chunk);

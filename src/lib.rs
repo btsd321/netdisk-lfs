@@ -37,9 +37,9 @@ pub use http::{
 };
 pub use logging::init as init_logging;
 pub use store::{
-    BlobError, BlobStore, CasStore, ChunkSizeError, DEFAULT_CHUNK_SIZE_BYTES, FakeStore,
-    ObjectMeta, ObjectStore, Oid, OidError, Overwrite, Quota, Sha256Writer, StoreError, hash_file,
-    object_path,
+    BlobError, BlobFuture, BlobStore, CasStore, ChunkSizeError, DEFAULT_CHUNK_SIZE_BYTES,
+    FakeStore, ObjectMeta, ObjectStore, Oid, OidError, Overwrite, Quota, Sha256Writer, StoreError,
+    hash_file, object_path,
 };
 pub use webdav::{
     GetOutcome, Overwrite as WebdavOverwrite, RetryPolicy as WebdavRetryPolicy, WebdavBlobStore,

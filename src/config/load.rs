@@ -115,7 +115,7 @@ impl Config {
         Ok(config)
     }
 
-    /// 语义校验：分片阈值在合法区间，已配置后端的路径与上限合法。
+    /// 语义校验：分片阈值在合法区间，当前活动后端的路径与上限合法。
     fn validate(&self) -> Result<(), ConfigError> {
         if self.storage.chunk_size_bytes == 0 {
             return Err(ConfigError::invalid("storage.chunk_size_bytes 必须大于 0"));
@@ -126,7 +126,7 @@ impl Config {
                 self.storage.chunk_size_bytes
             )));
         }
-        // 两个后端段只要出现在配置里就都校验，切换后端时不会到启动才发现参数错误。
+        // 非活动后端段在 parse_storage 中不会被构造，因此这里只出现活动后端。
         if let Some(bdpan) = &self.storage.bdpan {
             if !is_under_authorized_root(&bdpan.objects_root) {
                 return Err(ConfigError::invalid(format!(
@@ -206,6 +206,10 @@ fn parse_storage(raw: RawStorage, env: &EnvSource) -> Result<StorageConfig, Conf
         bdpan_timeout_secs,
         bdpan_min_throughput_bytes_per_sec,
     } = raw;
+    let legacy_hint = match backend {
+        StorageBackend::Webdav => "，并新增 [storage.webdav] 段",
+        StorageBackend::Bdpan => "，并保持 backend = \"bdpan\"",
+    };
     for (name, present) in [
         ("objects_root", objects_root.is_some()),
         ("tmp_root", tmp_root.is_some()),
@@ -216,25 +220,32 @@ fn parse_storage(raw: RawStorage, env: &EnvSource) -> Result<StorageConfig, Conf
     ] {
         if present {
             return Err(ConfigError::invalid(format!(
-                "storage.{name} 是旧版扁平存储配置字段，已不再支持：请把 bdpan 参数迁移到 [storage.bdpan]，并在 [storage] 选择 backend、新增 [storage.webdav] 段；迁移说明见 config.toml.example"
+                "storage.{name} 是旧版扁平存储配置字段，已不再支持：请把 bdpan 参数迁移到 [storage.bdpan]{legacy_hint}；迁移说明见 config.toml.example"
             )));
         }
     }
-    let bdpan = bdpan.map(|raw| parse_bdpan_storage(raw, env)).transpose()?;
-    let webdav = webdav.map(|raw| parse_webdav_storage(raw, env)).transpose()?;
-    match backend {
-        StorageBackend::Bdpan if bdpan.is_none() => {
-            return Err(ConfigError::invalid(
-                "storage.backend = \"bdpan\" 时需要 [storage.bdpan] 段",
-            ));
+    // 只解析当前 backend 的 section；非活动段可以保留在 TOML 里供切换，但不构造、
+    // 不要求满足活动后端的凭据/路径/必填字段。
+    let (bdpan, webdav) = match backend {
+        StorageBackend::Bdpan => {
+            let table = bdpan.ok_or_else(|| {
+                ConfigError::invalid("storage.backend = \"bdpan\" 时需要 [storage.bdpan] 段")
+            })?;
+            let raw: RawBdpan = table.try_into().map_err(|source| {
+                ConfigError::invalid(format!("解析 [storage.bdpan] 失败：{source}"))
+            })?;
+            (Some(parse_bdpan_storage(raw, env)?), None)
         },
-        StorageBackend::Webdav if webdav.is_none() => {
-            return Err(ConfigError::invalid(
-                "storage.backend = \"webdav\" 时需要 [storage.webdav] 段",
-            ));
+        StorageBackend::Webdav => {
+            let table = webdav.ok_or_else(|| {
+                ConfigError::invalid("storage.backend = \"webdav\" 时需要 [storage.webdav] 段")
+            })?;
+            let raw: RawWebdav = table.try_into().map_err(|source| {
+                ConfigError::invalid(format!("解析 [storage.webdav] 失败：{source}"))
+            })?;
+            (None, Some(parse_webdav_storage(raw, env)?))
         },
-        _ => {},
-    }
+    };
     Ok(StorageConfig { backend, max_object_bytes, chunk_size_bytes, bdpan, webdav })
 }
 
@@ -416,13 +427,14 @@ struct RawServer {
 struct RawStorage {
     #[serde(default)]
     backend: StorageBackend,
+    #[serde(default)]
     max_object_bytes: u64,
     #[serde(default = "default_chunk_size_bytes")]
     chunk_size_bytes: u64,
     #[serde(default)]
-    bdpan: Option<RawBdpan>,
+    bdpan: Option<toml::Table>,
     #[serde(default)]
-    webdav: Option<RawWebdav>,
+    webdav: Option<toml::Table>,
     /// 旧版扁平 storage 字段：只用于启动期给出明确迁移错误，不再参与构造。
     #[serde(default)]
     objects_root: Option<String>,
@@ -617,6 +629,8 @@ objects_root = "/apps/bdpan/lfs"
 tmp_root = "/apps/bdpan/lfs/tmp"
 bdpan_bin = "/usr/local/bin/bdpan"
 max_bdpan_procs = 4
+bdpan_timeout_secs = 77
+bdpan_min_throughput_bytes_per_sec = 2048
 
 [storage.webdav]
 url = "http://127.0.0.1:5244/dav"
@@ -624,9 +638,9 @@ username = "netdisk-lfs"
 password = "test-password"
 objects_root = "/"
 tmp_root = "/tmp"
-max_requests = 2
-timeout_secs = 300
-min_throughput_bytes_per_sec = 102400
+max_requests = 5
+timeout_secs = 42
+min_throughput_bytes_per_sec = 8192
 
 [cache]
 dir = "/var/lib/netdisk-lfs/cache"
@@ -696,9 +710,14 @@ db = "/var/lib/netdisk-lfs/accounts.db"
         load(contents, env_pairs).expect_err("配置应被拒绝").to_string()
     }
 
-    /// 合法配置应解析全部段；缺省 `backend` 为 webdav，未配置的可选项取缺省值。
+    /// 把 `VALID_CONFIG` 的 backend 显式改为 bdpan，用于覆盖 bdpan 活动路径。
+    fn bdpan_config() -> String {
+        VALID_CONFIG.replacen("[storage]\n", "[storage]\nbackend = \"bdpan\"\n", 1)
+    }
+
+    /// 合法配置应只解析活动 webdav 段，并读取显式配置的可选字段。
     #[test]
-    fn given_valid_config_when_load_then_all_sections_are_parsed() {
+    fn given_valid_config_when_load_then_active_webdav_section_parsed() {
         let config = load(VALID_CONFIG, &[]).expect("合法配置应加载成功");
 
         assert_eq!(config.server.listen, "127.0.0.1:9001".parse::<SocketAddr>().expect("地址"));
@@ -710,22 +729,16 @@ db = "/var/lib/netdisk-lfs/accounts.db"
             crate::store::DEFAULT_CHUNK_SIZE_BYTES,
             "缺省分片阈值为 2 GiB"
         );
-        let bdpan = config.storage.bdpan.as_ref().expect("[storage.bdpan] 应被解析");
-        assert_eq!(bdpan.objects_root, "/apps/bdpan/lfs");
-        assert_eq!(bdpan.tmp_root, "/apps/bdpan/lfs/tmp");
-        assert_eq!(bdpan.bdpan_bin, PathBuf::from("/usr/local/bin/bdpan"));
-        assert_eq!(bdpan.max_bdpan_procs, 4);
-        assert_eq!(bdpan.bdpan_timeout_secs, 300);
-        assert_eq!(bdpan.bdpan_min_throughput_bytes_per_sec, 102_400);
-        let webdav = config.storage.webdav.as_ref().expect("[storage.webdav] 应被解析");
+        assert!(config.storage.bdpan.is_none(), "非活动 bdpan 段不应构造成完整配置");
+        let webdav = config.storage.webdav.as_ref().expect("活动 webdav 段应被解析");
         assert_eq!(webdav.url, "http://127.0.0.1:5244/dav");
         assert_eq!(webdav.username, "netdisk-lfs");
         assert_eq!(webdav.password, "test-password");
         assert_eq!(webdav.objects_root, "/");
         assert_eq!(webdav.tmp_root, "/tmp");
-        assert_eq!(webdav.max_requests, 2);
-        assert_eq!(webdav.timeout_secs, 300);
-        assert_eq!(webdav.min_throughput_bytes_per_sec, 102_400);
+        assert_eq!(webdav.max_requests, 5, "显式 max_requests 应覆盖缺省值");
+        assert_eq!(webdav.timeout_secs, 42, "显式 timeout_secs 应覆盖缺省值");
+        assert_eq!(webdav.min_throughput_bytes_per_sec, 8192, "显式 min_throughput 应覆盖缺省值");
         assert_eq!(config.cache.dir, PathBuf::from("/var/lib/netdisk-lfs/cache"));
         assert_eq!(config.cache.max_bytes, 214_748_364_800);
         assert_eq!(config.accounts.db, PathBuf::from("/var/lib/netdisk-lfs/accounts.db"));
@@ -744,6 +757,22 @@ db = "/var/lib/netdisk-lfs/accounts.db"
         assert_eq!(config.auth.users["bob"].role, Role::Readonly);
         assert_eq!(config.runtime_env, crate::config::model::RuntimeEnv::Dev);
         assert_eq!(config.data_dir, None);
+    }
+
+    /// 显式选择 bdpan 后应只解析 `[storage.bdpan]`，并读取非默认可选参数。
+    #[test]
+    fn given_bdpan_backend_when_load_then_bdpan_section_parsed_and_webdav_ignored() {
+        let config = load(&bdpan_config(), &[]).expect("bdpan 配置应合法");
+
+        assert_eq!(config.storage.backend, StorageBackend::Bdpan);
+        assert!(config.storage.webdav.is_none(), "非活动 webdav 段不应构造成完整配置");
+        let bdpan = config.storage.bdpan.as_ref().expect("活动 bdpan 段应被解析");
+        assert_eq!(bdpan.objects_root, "/apps/bdpan/lfs");
+        assert_eq!(bdpan.tmp_root, "/apps/bdpan/lfs/tmp");
+        assert_eq!(bdpan.bdpan_bin, PathBuf::from("/usr/local/bin/bdpan"));
+        assert_eq!(bdpan.max_bdpan_procs, 4);
+        assert_eq!(bdpan.bdpan_timeout_secs, 77, "显式 bdpan_timeout_secs 应生效");
+        assert_eq!(bdpan.bdpan_min_throughput_bytes_per_sec, 2048, "显式 bdpan 最低吞吐应生效");
     }
 
     /// 省略 `backend` 且只有 webdav 段时仍默认选择 webdav，并给可选项补缺省值。
@@ -797,15 +826,29 @@ db = "/var/lib/netdisk-lfs/accounts.db"
         assert!(message.contains("[storage.bdpan]"), "实际错误：{message}");
     }
 
-    /// 两个后端段同时存在时都要解析；即使当前选择 webdav，bdpan 段非法也要报错。
+    /// bdpan 为活动后端时，保留的 webdav 段即使口令为空且未设 env 也不阻断启动。
     #[test]
-    fn given_both_sections_when_load_then_inactive_section_is_still_validated() {
+    fn given_bdpan_backend_with_empty_webdav_password_when_load_then_inactive_ignored() {
+        let contents = bdpan_config().replace("password = \"test-password\"", "password = \"\"");
+
+        let config = load(&contents, &[]).expect("非活动 webdav 缺口令不应阻断 bdpan 启动");
+
+        assert_eq!(config.storage.backend, StorageBackend::Bdpan);
+        assert!(config.storage.webdav.is_none());
+        assert!(config.storage.bdpan.is_some());
+    }
+
+    /// webdav 为活动后端时，保留的 bdpan 段即使参数非法也不阻断启动。
+    #[test]
+    fn given_webdav_backend_with_invalid_bdpan_when_load_then_inactive_ignored() {
         let contents =
             VALID_CONFIG.replace("objects_root = \"/apps/bdpan/lfs\"", "objects_root = \"/lfs\"");
 
-        let message = load_error(&contents, &[]);
+        let config = load(&contents, &[]).expect("非活动 bdpan 路径非法不应阻断 webdav 启动");
 
-        assert!(message.contains("storage.bdpan.objects_root"), "实际错误：{message}");
+        assert_eq!(config.storage.backend, StorageBackend::Webdav);
+        assert!(config.storage.bdpan.is_none());
+        assert!(config.storage.webdav.is_some());
     }
 
     /// `/` 可以作为 webdav 账号根内对象根，`/tmp` 是它的严格子目录。
@@ -1027,6 +1070,45 @@ dir = "/var/lib/netdisk-lfs/cache"
         assert!(message.contains("迁移"), "应提示查阅迁移说明：{message}");
     }
 
+    /// 旧版扁平字段在显式 bdpan 后端时提示迁移到 `[storage.bdpan]`，不要求 webdav 段。
+    #[test]
+    fn given_legacy_flat_storage_with_bdpan_backend_when_load_then_hint_omits_webdav() {
+        let contents = r#"
+[server]
+listen = "127.0.0.1:9001"
+
+[storage]
+backend = "bdpan"
+objects_root = "/apps/bdpan/lfs"
+tmp_root = "/apps/bdpan/lfs/tmp"
+bdpan_bin = "/usr/local/bin/bdpan"
+max_object_bytes = 4294967296
+max_bdpan_procs = 4
+
+[cache]
+dir = "/var/lib/netdisk-lfs/cache"
+"#;
+
+        let message = load_error(contents, &[]);
+
+        assert!(message.contains("[storage.bdpan]"), "应提示迁移目标段：{message}");
+        assert!(message.contains("backend = \"bdpan\""), "应提示保持 bdpan 后端：{message}");
+        assert!(
+            !message.contains("[storage.webdav]"),
+            "bdpan 迁移提示不应要求 webdav 段：{message}"
+        );
+    }
+
+    /// 缺少 `max_object_bytes` 时默认 0（不限制）。
+    #[test]
+    fn given_missing_max_object_bytes_when_load_then_defaults_to_unlimited() {
+        let contents = WEBDAV_ONLY_CONFIG.replace("max_object_bytes = 0\n", "");
+
+        let config = load(&contents, &[]).expect("max_object_bytes 应有缺省值 0");
+
+        assert_eq!(config.storage.max_object_bytes, 0);
+    }
+
     #[test]
     fn given_missing_required_section_when_load_then_parse_error_names_field() {
         let contents = VALID_CONFIG.replace("[server]", "[server-typo]");
@@ -1046,9 +1128,10 @@ dir = "/var/lib/netdisk-lfs/cache"
         assert!(message.contains("9001"), "实际错误：{message}");
     }
 
+    /// `[storage.bdpan]` 拼错键名时 deny_unknown_fields 立即报错。
     #[test]
     fn given_unknown_field_when_load_then_typo_is_rejected() {
-        let contents = VALID_CONFIG.replace("max_bdpan_procs = 4", "max_bdpan_proc = 4");
+        let contents = bdpan_config().replace("max_bdpan_procs = 4", "max_bdpan_proc = 4");
 
         let message = load_error(&contents, &[]);
 
@@ -1144,23 +1227,25 @@ dir = "/var/lib/netdisk-lfs/cache"
         assert!(message.contains("BDPAN_BIN"), "实际错误：{message}");
     }
 
+    /// bdpan 的 `objects_root` 不在授权目录 `/apps/bdpan/` 下时拒绝。
     #[test]
     fn given_remote_root_outside_authorized_dir_when_load_then_rejected() {
         let contents =
-            VALID_CONFIG.replace("objects_root = \"/apps/bdpan/lfs\"", "objects_root = \"/lfs\"");
+            bdpan_config().replace("objects_root = \"/apps/bdpan/lfs\"", "objects_root = \"/lfs\"");
 
         let message = load_error(&contents, &[]);
 
         assert!(message.contains("/apps/bdpan"), "实际错误：{message}");
     }
 
+    /// bdpan 根路径含 `..` 路径段时拒绝。
     #[test]
     fn given_dotdot_segment_in_remote_root_when_load_then_rejected() {
-        let contents = VALID_CONFIG.replace(
+        let contents = bdpan_config().replace(
             "objects_root = \"/apps/bdpan/lfs\"",
             "objects_root = \"/apps/bdpan/lfs/../..\"",
         );
-        let tmp = VALID_CONFIG.replace(
+        let tmp = bdpan_config().replace(
             "tmp_root = \"/apps/bdpan/lfs/tmp\"",
             "tmp_root = \"/apps/bdpan/lfs/tmp/../..\"",
         );
@@ -1169,10 +1254,11 @@ dir = "/var/lib/netdisk-lfs/cache"
         assert!(load_error(&tmp, &[]).contains("路径段"), "实际错误见上");
     }
 
+    /// bdpan 可执行路径不是绝对路径时拒绝。
     #[test]
     fn given_relative_bdpan_bin_when_load_then_rejected() {
         let contents =
-            VALID_CONFIG.replace("bdpan_bin = \"/usr/local/bin/bdpan\"", "bdpan_bin = \"bdpan\"");
+            bdpan_config().replace("bdpan_bin = \"/usr/local/bin/bdpan\"", "bdpan_bin = \"bdpan\"");
 
         let message = load_error(&contents, &[]);
 
@@ -1191,7 +1277,7 @@ dir = "/var/lib/netdisk-lfs/cache"
     /// bdpan 的 `tmp_root` 不在其 `objects_root` 之下时拒绝。
     #[test]
     fn given_tmp_root_outside_objects_root_when_load_then_rejected() {
-        let contents = VALID_CONFIG
+        let contents = bdpan_config()
             .replace("tmp_root = \"/apps/bdpan/lfs/tmp\"", "tmp_root = \"/apps/bdpan/other-tmp\"");
 
         let message = load_error(&contents, &[]);
@@ -1210,9 +1296,10 @@ dir = "/var/lib/netdisk-lfs/cache"
         assert_eq!(config.storage.max_object_bytes, 0);
     }
 
+    /// bdpan 的并发进程上限为 0 时拒绝。
     #[test]
     fn given_zero_bdpan_procs_when_load_then_rejected() {
-        let contents = VALID_CONFIG.replace("max_bdpan_procs = 4", "max_bdpan_procs = 0");
+        let contents = bdpan_config().replace("max_bdpan_procs = 4", "max_bdpan_procs = 0");
 
         assert!(load_error(&contents, &[]).contains("max_bdpan_procs"));
     }

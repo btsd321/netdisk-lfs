@@ -20,11 +20,10 @@ use axum::http::{Method, StatusCode};
 use http_body_util::BodyExt;
 use netdisk_lfs::{
     AccountsConfig, AppState, AuthConfig, BackendKind, BackendState, BdpanClient, BdpanConfig,
-    BdpanProbe, BlobError, BlobStore, Cache, CacheConfig, Config, DEFAULT_CHUNK_SIZE_BYTES,
-    FakeStore, GetOutcome, ObjectStore, Oid, PROBE_TTL, RetryPolicy, Role, RuntimeEnv,
-    ServerConfig, StorageBackend, StorageConfig, StorageProbe, UserConfig, WebdavBlobStore,
-    WebdavClient, WebdavClientConfig, WebdavError, WebdavOverwrite, WebdavProbe, WebdavRetryPolicy,
-    router,
+    BdpanProbe, BlobFuture, Cache, CacheConfig, Config, DEFAULT_CHUNK_SIZE_BYTES, FakeStore,
+    GetOutcome, ObjectStore, Oid, PROBE_TTL, RetryPolicy, Role, RuntimeEnv, ServerConfig,
+    StorageBackend, StorageConfig, StorageProbe, UserConfig, WebdavBlobStore, WebdavClient,
+    WebdavClientConfig, WebdavError, WebdavOverwrite, WebdavProbe, WebdavRetryPolicy, router,
 };
 use serde_json::{Value, json};
 use tower::ServiceExt;
@@ -181,29 +180,21 @@ fn webdav_probe(server: &FakeWebdav, objects_root: &str, ttl: Duration) -> Webda
     WebdavProbe::new(client, objects_root, ttl)
 }
 
-/// 仅通过 crate 根导出构造 WebdavProbe 与 WebdavBlobStore，验证根 API 自洽且不联网。
-#[tokio::test]
-async fn given_root_exports_when_building_webdav_probe_and_store_then_ready_without_network() {
+/// 仅通过 crate 根导出构造 WebdavProbe 与 WebdavBlobStore，确认根 API 类型可解析。
+#[test]
+fn given_root_exports_when_building_webdav_probe_and_store_then_types_resolve() {
     let config = WebdavClientConfig::new("http://example.test/dav", "user", "root-api-password");
     let probe = WebdavProbe::from_client_config(&config, "/").expect("根 API 应能构造探活器");
     let client = WebdavClient::new(config).expect("根 API 应能构造客户端");
-    let store = WebdavBlobStore::new(client);
+    let _store = WebdavBlobStore::new(client);
 
-    assert_eq!(probe.ttl(), PROBE_TTL);
     assert_eq!(probe.backend_kind(), BackendKind::Webdav);
-    let err = store.quota().await.expect_err("WebDAV 不实现配额");
-    assert!(matches!(err, BlobError::Unimplemented { operation: "quota" }), "实际错误：{err}");
-    let err = WebdavClient::new(WebdavClientConfig::new(
-        "ftp://example.test/dav",
-        "user",
-        "root-api-password",
-    ))
-    .expect_err("非法协议应暴露根导出的 WebdavError");
-    assert!(matches!(err, WebdavError::Config { .. }), "实际错误：{err}");
-    let outcome = GetOutcome::RangeNotSatisfiable { requested_offset: 0, remote_size: None };
-    assert!(matches!(outcome, GetOutcome::RangeNotSatisfiable { .. }));
-    assert_eq!(WebdavRetryPolicy::none().max_retries, 0);
-    assert!(matches!(WebdavOverwrite::FailIfExists, WebdavOverwrite::FailIfExists));
+    // 其余根导出只需保证类型/别名可解析；具体行为由对应模块单测覆盖。
+    let _: Option<GetOutcome> = None;
+    let _: Option<WebdavError> = None;
+    let _: Option<BlobFuture<'static, ()>> = None;
+    let _: WebdavRetryPolicy = WebdavRetryPolicy::none();
+    let _: WebdavOverwrite = WebdavOverwrite::FailIfExists;
 }
 
 /// 假 WebDAV 收到的 `HEAD` 路径（按到达顺序）。

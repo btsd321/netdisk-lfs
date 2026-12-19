@@ -16,8 +16,9 @@ use axum::http::header;
 use axum::http::{HeaderMap, Method, Request, StatusCode};
 use http_body_util::BodyExt;
 use netdisk_lfs::{
-    AccountsConfig, AppState, AuthConfig, BdpanConfig, CacheConfig, Config, FakeStore, ObjectStore,
-    Oid, Role, RuntimeEnv, ServerConfig, StorageBackend, StorageConfig, UserConfig, router,
+    AccountsConfig, AppState, AuthConfig, BdpanConfig, CacheConfig, Config,
+    DEFAULT_CHUNK_SIZE_BYTES, FakeStore, ObjectStore, Oid, Role, RuntimeEnv, ServerConfig,
+    StorageBackend, StorageConfig, UserConfig, router,
 };
 use serde_json::{Value, json};
 use tower::ServiceExt;
@@ -118,7 +119,7 @@ fn test_config(data_dir: &Path, max_object_bytes: u64) -> Config {
         storage: StorageConfig {
             backend: StorageBackend::Bdpan,
             max_object_bytes,
-            chunk_size_bytes: 2_147_483_648,
+            chunk_size_bytes: DEFAULT_CHUNK_SIZE_BYTES,
             bdpan: Some(BdpanConfig {
                 objects_root: "/apps/bdpan/lfs".to_owned(),
                 tmp_root: "/apps/bdpan/lfs/tmp".to_owned(),
@@ -296,7 +297,7 @@ async fn given_body_over_limit_when_put_then_422_and_no_object_no_leftover() {
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
     assert!(
         body["message"].as_str().is_some_and(|message| message.contains("上限")),
-        "错误信息应说明单文件上限：{body}"
+        "错误信息应说明单对象上限：{body}"
     );
     assert_error_contract(&headers, &body);
     app.assert_absent(&oid).await;
