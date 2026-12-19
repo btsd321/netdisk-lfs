@@ -1,10 +1,10 @@
 //! [`WebdavBlobStore`]：把 [`BlobStore`] 的原始文件操作映射到 [`WebdavClient`]。
 //!
 //! 超时、并发限流、重试与 HTTP 状态分类全部留在 [`WebdavClient`]；这里只做
-//! WebDAV 语义适配：逐级 `MKCOL`、`MOVE` 的覆盖策略与 412/404 分类、`DELETE`
-//! 的 404 幂等，以及下载遇到 416 时判断「本地是否已经完整」。不实现配额查询，
-//! 也不做分片、内容校验或续传策略（这些由上层 [`CasStore`](crate::store::CasStore)
-//! 与缓存层负责）。
+//! WebDAV 语义适配：逐级 `MKCOL`（仅 405 视为已存在）、`MOVE` 的覆盖策略与
+//! 412/404 分类、`DELETE` 的 404 幂等，以及下载结果与 416 时的大小完成判定。
+//! 不实现配额查询，也不做分片、内容哈希校验或续传策略（这些由上层
+//! [`CasStore`](crate::store::CasStore) 与缓存层负责）。
 
 use std::io::ErrorKind;
 use std::path::Path;
@@ -42,7 +42,9 @@ impl BlobStore for WebdavBlobStore {
     ) -> BlobFuture<'a, ()> {
         Box::pin(async move {
             match self.client.get_file(path, dest, Some(expected_size)).await {
-                Ok(GetOutcome::Downloaded { .. }) => Ok(()),
+                Ok(GetOutcome::Downloaded { total_bytes, remote_size, .. }) => {
+                    downloaded_result(path, expected_size, total_bytes, remote_size)
+                },
                 Ok(GetOutcome::RangeNotSatisfiable { remote_size, .. }) => {
                     range_result(path, dest, expected_size, remote_size).await
                 },
@@ -61,13 +63,15 @@ impl BlobStore for WebdavBlobStore {
         overwrite: Overwrite,
     ) -> BlobFuture<'a, ()> {
         Box::pin(async move {
-            let overwrite = match overwrite {
+            let dav_overwrite = match overwrite {
                 Overwrite::Forbid => WebdavOverwrite::FailIfExists,
                 Overwrite::Allow => WebdavOverwrite::Replace,
             };
-            match self.client.move_path(src, dst, overwrite).await {
+            match self.client.move_path(src, dst, dav_overwrite).await {
                 Ok(()) => Ok(()),
-                Err(err @ WebdavError::PreconditionFailed { .. }) => {
+                Err(err @ WebdavError::PreconditionFailed { .. })
+                    if overwrite == Overwrite::Forbid =>
+                {
                     tracing::warn!(src, dst, error = %err, "WebDAV MOVE 目标已存在");
                     Err(BlobError::AlreadyExists { path: dst.to_owned() })
                 },
@@ -86,7 +90,7 @@ impl BlobStore for WebdavBlobStore {
     fn mkdir_all<'a>(&'a self, path: &'a str) -> BlobFuture<'a, ()> {
         Box::pin(async move {
             // 不缓存已建目录：目录可能被其它进程/外部删除，缓存会误判；每次逐级
-            // MKCOL，已存在由 405/406/423 折成幂等成功。
+            // MKCOL，已存在仅由 405 折成幂等成功。
             for dir in directory_prefixes(path)? {
                 match self.client.mkcol(&dir).await {
                     Ok(()) => {},
@@ -115,10 +119,11 @@ fn backend(err: WebdavError) -> BlobError {
     BlobError::Backend { message: err.to_string(), source: Some(Box::new(err)) }
 }
 
-/// `MKCOL` 的「已存在」状态：405 Method Not Allowed、406 Not Acceptable 与
-/// 423 Locked（客户端重试后仍返回时也一样）。
+/// `MKCOL` 的「已存在」状态：只信任 405 Method Not Allowed（OpenList v4.2.10
+/// 的 MKCOL 已存在返回 405）。406/423 可能分别表示不接受或锁定，不能当作目录
+/// 已存在的证明，按后端错误传播。
 fn is_mkcol_exists(err: &WebdavError) -> bool {
-    matches!(err.status_code(), Some(405 | 406 | 423))
+    err.status_code() == Some(405)
 }
 
 /// 把目录路径规范成从根开始的逐级前缀（含目标本身，不含根），并拒绝 `.`/`..` 段。
@@ -139,6 +144,28 @@ fn directory_prefixes(path: &str) -> Result<Vec<String>, BlobError> {
         prefixes.push(current.clone());
     }
     Ok(prefixes)
+}
+
+/// GET 返回 `Downloaded` 时校验大小：客户端可能在服务端只返回较短 206 或大小
+/// 不符的 200 时仍报告成功；这里要求本地总大小等于期望值，且远端大小已知时也
+/// 必须一致，否则按 [`WebdavError::Unexpected`] 报后端错误。
+fn downloaded_result(
+    path: &str,
+    expected_size: u64,
+    total_bytes: u64,
+    remote_size: Option<u64>,
+) -> Result<(), BlobError> {
+    if total_bytes == expected_size && remote_size.is_none_or(|size| size == expected_size) {
+        return Ok(());
+    }
+    Err(backend(WebdavError::Unexpected {
+        operation: "GET",
+        path: path.to_owned(),
+        detail: format!(
+            "下载结果与期望大小不符：期望 {expected_size}，本地 {total_bytes}，远端 {}",
+            describe_size(remote_size),
+        ),
+    }))
 }
 
 /// GET 收到 416 时判定是否已完成：只有「本地文件存在且大小等于期望值，同时服务端
@@ -486,6 +513,88 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn given_short_206_when_get_file_then_backend_error() {
+        let server = FakeServer::start(|recorded| {
+            if recorded.method == "GET" && header(recorded, "range") == Some("bytes=5-") {
+                range_response("bytes 5-9/11", b" worl")
+            } else {
+                status_response(StatusCode::BAD_REQUEST)
+            }
+        })
+        .await;
+        let store = store_for(&server);
+        let temp = TempDir::new("webdav-blob-short-206");
+        let dest = temp.path().join("object.bin");
+        std::fs::write(&dest, b"hello").expect("写本地前缀");
+
+        let err = store.get_file("/objects/oid", &dest, 11).await.expect_err("短 206 不能当成功");
+
+        assert!(matches!(backend_source(&err), WebdavError::Unexpected { .. }), "实际错误：{err}");
+        assert_eq!(std::fs::read(&dest).expect("读取下载结果"), b"hello worl");
+    }
+
+    #[tokio::test]
+    async fn given_short_200_when_get_file_then_backend_error() {
+        let server = FakeServer::start(|recorded| {
+            if recorded.method == "GET" {
+                bytes_response(StatusCode::OK, b"hello")
+            } else {
+                status_response(StatusCode::METHOD_NOT_ALLOWED)
+            }
+        })
+        .await;
+        let store = store_for(&server);
+        let temp = TempDir::new("webdav-blob-short-200");
+        let dest = temp.path().join("object.bin");
+
+        let err = store.get_file("/objects/oid", &dest, 11).await.expect_err("短 200 不能当成功");
+
+        assert!(matches!(backend_source(&err), WebdavError::Unexpected { .. }), "实际错误：{err}");
+        assert_eq!(std::fs::read(&dest).expect("读取下载结果"), b"hello");
+    }
+
+    #[tokio::test]
+    async fn given_oversized_200_when_get_file_then_backend_error() {
+        let server = FakeServer::start(|recorded| {
+            if recorded.method == "GET" {
+                bytes_response(StatusCode::OK, b"hello world")
+            } else {
+                status_response(StatusCode::METHOD_NOT_ALLOWED)
+            }
+        })
+        .await;
+        let store = store_for(&server);
+        let temp = TempDir::new("webdav-blob-long-200");
+        let dest = temp.path().join("object.bin");
+
+        let err =
+            store.get_file("/objects/oid", &dest, 5).await.expect_err("过长的 200 不能当成功");
+
+        assert!(matches!(backend_source(&err), WebdavError::Unexpected { .. }), "实际错误：{err}");
+    }
+
+    #[tokio::test]
+    async fn given_206_remote_size_mismatch_when_get_file_then_backend_error() {
+        let server = FakeServer::start(|recorded| {
+            if recorded.method == "GET" && header(recorded, "range") == Some("bytes=4-") {
+                range_response("bytes 4-4/10", b"o")
+            } else {
+                status_response(StatusCode::BAD_REQUEST)
+            }
+        })
+        .await;
+        let store = store_for(&server);
+        let temp = TempDir::new("webdav-blob-206-remote-mismatch");
+        let dest = temp.path().join("object.bin");
+        std::fs::write(&dest, b"hell").expect("写本地前缀");
+
+        let err =
+            store.get_file("/objects/oid", &dest, 5).await.expect_err("远端大小不符不能当成功");
+
+        assert!(matches!(backend_source(&err), WebdavError::Unexpected { .. }), "实际错误：{err}");
+    }
+
+    #[tokio::test]
     async fn given_dest_matches_expected_size_when_get_416_then_ok() {
         let server = FakeServer::start(|recorded| {
             if recorded.method == "GET" && header(recorded, "range") == Some("bytes=5-") {
@@ -581,6 +690,25 @@ mod tests {
         assert_eq!(header(&requests[0], "overwrite"), Some("F"));
         let expected_destination = format!("http://{}/dav/objects/aa/b", server.addr);
         assert_eq!(header(&requests[0], "destination"), Some(expected_destination.as_str()));
+    }
+
+    #[tokio::test]
+    async fn given_move_412_when_allow_then_backend_error_with_source() {
+        let server = FakeServer::start(|_| status_response(StatusCode::PRECONDITION_FAILED)).await;
+        let store = store_for(&server);
+
+        let err = store
+            .move_file("/tmp/a", "/objects/b", Overwrite::Allow)
+            .await
+            .expect_err("Replace 下 412 不应映射 AlreadyExists");
+
+        assert!(
+            matches!(backend_source(&err), WebdavError::PreconditionFailed { status: 412, .. }),
+            "实际错误：{err}"
+        );
+        let requests = server.requests();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(header(&requests[0], "overwrite"), Some("T"));
     }
 
     #[tokio::test]
@@ -689,7 +817,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn given_mkcol_existing_statuses_when_mkdir_all_then_treated_as_existing() {
+    async fn given_mkcol_405_when_mkdir_all_then_treated_as_existing() {
         let server = FakeServer::start(|recorded| {
             if recorded.method != "MKCOL" {
                 return status_response(StatusCode::BAD_REQUEST);
@@ -697,8 +825,6 @@ mod tests {
             let status = match recorded.target.as_str() {
                 "/dav/a" => StatusCode::CREATED,
                 "/dav/a/b" => StatusCode::METHOD_NOT_ALLOWED,
-                "/dav/a/b/c" => StatusCode::NOT_ACCEPTABLE,
-                "/dav/a/b/c/d" => StatusCode::LOCKED,
                 _ => return status_response(StatusCode::BAD_REQUEST),
             };
             status_response(status)
@@ -706,13 +832,32 @@ mod tests {
         .await;
         let store = store_for(&server);
 
-        store.mkdir_all("/a/b/c/d").await.expect("405/406/423 应视为已存在");
+        store.mkdir_all("/a/b").await.expect("405 应视为目录已存在");
 
-        assert_eq!(server.requests().len(), 4);
+        assert_eq!(server.requests().len(), 2);
     }
 
     #[tokio::test]
-    async fn given_mkcol_423_after_client_retries_when_mkdir_all_then_ok() {
+    async fn given_mkcol_406_when_mkdir_all_then_backend_error_and_stops() {
+        let server = FakeServer::start(|recorded| match recorded.target.as_str() {
+            "/dav/a" => status_response(StatusCode::CREATED),
+            "/dav/a/b" => status_response(StatusCode::NOT_ACCEPTABLE),
+            _ => status_response(StatusCode::BAD_REQUEST),
+        })
+        .await;
+        let store = store_for(&server);
+
+        let err = store.mkdir_all("/a/b/c").await.expect_err("406 不能证明目录已存在");
+
+        assert!(
+            matches!(backend_source(&err), WebdavError::HttpStatus { status: 406, .. }),
+            "实际错误：{err}"
+        );
+        assert_eq!(server.requests().len(), 2, "406 后不应继续创建更深目录");
+    }
+
+    #[tokio::test]
+    async fn given_mkcol_423_after_client_retries_when_mkdir_all_then_backend_error() {
         let server = FakeServer::start(|recorded| {
             if recorded.method == "MKCOL" {
                 status_response(StatusCode::LOCKED)
@@ -723,8 +868,12 @@ mod tests {
         .await;
         let store = store_with(&server, RetryPolicy::new(2, Duration::from_millis(1), 1));
 
-        store.mkdir_all("/tmp").await.expect("423 重试后仍应视为已存在");
+        let err = store.mkdir_all("/tmp").await.expect_err("423 是锁定，不能当作目录已存在");
 
+        assert!(
+            matches!(backend_source(&err), WebdavError::RetryableStatus { status: 423, .. }),
+            "实际错误：{err}"
+        );
         assert_eq!(server.requests().len(), 3);
     }
 
