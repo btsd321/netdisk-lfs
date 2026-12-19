@@ -67,8 +67,11 @@ impl BlobStore for BdpanBlobStore {
                     }
                     // CLI 同名自动重命名意味着请求路径已被占用；这是「目标已存在」而
                     // 不是一般后端故障。
-                    tracing::debug!(path, error = %err, "bdpan upload 目标路径已存在");
+                    tracing::warn!(path, error = %err, "bdpan upload 目标路径已存在");
                     Err(BlobError::AlreadyExists { path: path.to_owned() })
+                },
+                Err(BdpanError::LocalIo { path: local_path, source }) => {
+                    Err(BlobError::Io { path: local_path, source })
                 },
                 Err(err) => Err(backend(err)),
             }
@@ -109,14 +112,21 @@ impl BlobStore for BdpanBlobStore {
                 });
             }
             if overwrite == Overwrite::Allow {
-                // `mv` 本身不覆盖；允许覆盖时先删目标，再走同一条不覆盖的移动路径。
+                // `mv` 本身不覆盖；允许覆盖时先确认源存在，再删目标，避免源缺失时白白
+                // 删掉已有目标。源存在但随后消失的竞态无法在 CLI 侧原子消除。
+                if self.stat(src).await?.is_none() {
+                    return Err(BlobError::NotFound { path: src.to_owned() });
+                }
                 self.client.rm(dst).await.map_err(backend)?;
             }
             match self.client.mv(src, dst_dir).await {
                 Ok(()) => Ok(()),
                 Err(err @ BdpanError::DestinationExists { .. }) => {
-                    tracing::debug!(src, dst, error = %err, "bdpan mv 目标已存在");
+                    tracing::warn!(src, dst, error = %err, "bdpan mv 目标已存在");
                     Err(BlobError::AlreadyExists { path: dst.to_owned() })
+                },
+                Err(BdpanError::NotFound { .. }) => {
+                    Err(BlobError::NotFound { path: src.to_owned() })
                 },
                 Err(err) => Err(backend(err)),
             }
@@ -174,6 +184,8 @@ fn invalid_path(path: &str) -> BlobError {
 
 #[cfg(test)]
 mod tests {
+    use std::path::Path;
+
     use super::{BdpanBlobStore, join_path, parent_and_name};
     use crate::bdpan::{BdpanClient, BdpanClientConfig};
     use crate::store::{BlobError, BlobStore, Overwrite};
@@ -206,6 +218,21 @@ mod tests {
         let err = store().stat("no-parent").await.expect_err("缺少父目录应报错");
 
         assert!(matches!(err, BlobError::Backend { .. }), "实际错误：{err}");
+    }
+
+    #[tokio::test]
+    async fn given_missing_local_source_when_put_file_then_io_error_without_spawning() {
+        let missing = Path::new("/nonexistent/local-upload-source.bin");
+
+        let err = store()
+            .put_file("/apps/bdpan/lfs/tmp/x", missing)
+            .await
+            .expect_err("本地源缺失应报 Io");
+
+        match err {
+            BlobError::Io { path, .. } => assert_eq!(path, missing),
+            other => panic!("应映射为 BlobError::Io，实际：{other}"),
+        }
     }
 
     #[tokio::test]

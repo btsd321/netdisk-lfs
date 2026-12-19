@@ -555,3 +555,27 @@ async fn given_existing_destination_when_blob_move_file_allow_then_replaced() {
         b"new"
     );
 }
+
+#[tokio::test]
+async fn given_missing_source_when_blob_move_file_allow_then_not_found_and_target_kept() {
+    let fixture = Fixture::new();
+    let blob = fixture.blob();
+    fs::create_dir_all(fixture.remote_path("objects/dd/dd")).expect("建目标目录");
+    fs::write(fixture.remote_path("objects/dd/dd/missing.bin"), b"keep").expect("写已有目标");
+
+    let err = blob
+        .move_file(
+            &format!("{REMOTE_TMP_ROOT}/missing.bin"),
+            &format!("{REMOTE_OBJECTS_ROOT}/objects/dd/dd/missing.bin"),
+            Overwrite::Allow,
+        )
+        .await
+        .expect_err("源不存在应报 NotFound");
+
+    assert!(matches!(err, BlobError::NotFound { .. }), "实际错误：{err}");
+    assert_eq!(
+        fs::read(fixture.remote_path("objects/dd/dd/missing.bin")).expect("已有目标应保留"),
+        b"keep",
+        "源不存在时不得删除已有目标"
+    );
+}

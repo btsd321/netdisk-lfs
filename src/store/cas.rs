@@ -7,7 +7,7 @@
 use std::collections::HashMap;
 use std::io::ErrorKind;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
 use tokio::sync::Mutex as AsyncMutex;
 use tracing::{Instrument, Span};
@@ -37,10 +37,11 @@ pub struct CasStore<B> {
     /// 每个 oid 一把锁：同一对象的 `put` 在进程内全程串行。
     ///
     /// 并发 put 共享 `tmp/<oid>` 这一条非独占中转路径，没有锁时「先清残留再上传」
-    /// 会把对方的在途文件删掉，或触发 CLI 同名自动改名。条目首次 put 时创建、之后
-    /// 常驻——每条只是一个 64 字节 oid 加一把空锁，相对 4 GiB 对象可忽略，进程重启
-    /// 自然清空。跨进程/多实例竞态由 `move_file` 的 `AlreadyExists` + 回读复核兜底。
-    put_locks: AsyncMutex<HashMap<Oid, Arc<AsyncMutex<()>>>>,
+    /// 会把对方的在途文件删掉，或触发 CLI 同名自动改名。map 只保存 `Weak`：持有锁的
+    /// put 结束后强引用释放，失效条目在下次取锁时清理，避免长期多小对象场景下单调
+    /// 增长，同时不改变同 oid 并发串行语义。跨进程/多实例竞态由 `move_file` 的
+    /// `AlreadyExists` + 回读复核兜底。
+    put_locks: AsyncMutex<HashMap<Oid, Weak<AsyncMutex<()>>>>,
 }
 
 impl<B> CasStore<B> {
@@ -74,14 +75,24 @@ impl<B> CasStore<B> {
     fn remote_tmp(&self, oid: &Oid) -> String {
         format!("{}/{}", self.tmp_root, oid)
     }
+
+    /// 取（或创建）某个 oid 的进程内互斥锁。
+    ///
+    /// map 只保存 `Weak`：持有锁的 put 完成后强引用释放，条目在下次取锁时被清理，
+    /// 不会随处理过的 oid 数量单调增长；同一个 oid 的并发 put 仍共享同一把锁。
+    async fn oid_lock(&self, oid: &Oid) -> Arc<AsyncMutex<()>> {
+        let mut locks = self.put_locks.lock().await;
+        locks.retain(|_, lock| lock.strong_count() > 0);
+        if let Some(lock) = locks.get(oid).and_then(Weak::upgrade) {
+            return lock;
+        }
+        let lock = Arc::new(AsyncMutex::new(()));
+        locks.insert(oid.clone(), Arc::downgrade(&lock));
+        lock
+    }
 }
 
 impl<B: BlobStore> CasStore<B> {
-    /// 取（或创建）某个 oid 的进程内互斥锁。
-    async fn oid_lock(&self, oid: &Oid) -> Arc<AsyncMutex<()>> {
-        self.put_locks.lock().await.entry(oid.clone()).or_default().clone()
-    }
-
     async fn exists_inner(&self, oid: &Oid) -> Result<Option<ObjectMeta>, StoreError> {
         let remote = self.remote_object(oid);
         let size = self.blob.stat(&remote).await.map_err(map_blob_error)?;
@@ -305,13 +316,14 @@ async fn remove_file_quietly(path: &Path) {
 mod tests {
     use std::collections::HashMap;
     use std::path::{Path, PathBuf};
-    use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Mutex};
 
     use super::CasStore;
     use crate::store::{
         BlobError, BlobFuture, BlobStore, ObjectStore, Oid, Overwrite, StoreError, hash_file,
     };
+    use crate::test_support::TempDir;
 
     /// 下一次 `move_file` 的冲突形态。
     #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -451,39 +463,9 @@ mod tests {
         }
     }
 
-    /// 防止同进程并发构造的临时目录互相碰撞。
-    static TEMP_SEQ: AtomicU32 = AtomicU32::new(0);
-
-    /// 用例自己的临时目录；离开作用域即清理。
-    struct TempDir {
-        path: PathBuf,
-    }
-
-    impl TempDir {
-        fn new() -> Self {
-            let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
-            let path =
-                std::env::temp_dir().join(format!("netdisk-lfs-cas-{}-{seq}", std::process::id()));
-            std::fs::create_dir(&path).expect("创建临时目录");
-            Self { path }
-        }
-
-        fn join(&self, name: &str) -> PathBuf {
-            self.path.join(name)
-        }
-    }
-
-    impl Drop for TempDir {
-        fn drop(&mut self) {
-            if let Err(err) = std::fs::remove_dir_all(&self.path) {
-                eprintln!("清理临时目录 {} 失败：{err}", self.path.display());
-            }
-        }
-    }
-
     /// 写一个内容寻址夹具并返回 `(oid, 路径)`。
     async fn fixture(dir: &TempDir, contents: &[u8]) -> (Oid, PathBuf) {
-        let path = dir.join("source.bin");
+        let path = dir.path().join("source.bin");
         tokio::fs::write(&path, contents).await.expect("写入夹具");
         let digest = hash_file(&path).await.expect("计算夹具哈希");
         (Oid::parse(&digest).expect("合法 oid"), path)
@@ -500,8 +482,48 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn given_oid_locks_when_released_then_same_oid_shared_and_stale_entries_cleaned() {
+        let first_oid = Oid::parse(&"a".repeat(64)).expect("合法 oid");
+        let other_oid = Oid::parse(&"b".repeat(64)).expect("合法 oid");
+        let third_oid = Oid::parse(&"c".repeat(64)).expect("合法 oid");
+        let store = CasStore::<()>::new((), "/apps/bdpan/lfs", "/apps/bdpan/lfs/tmp");
+
+        let held = store.oid_lock(&first_oid).await;
+        let same = store.oid_lock(&first_oid).await;
+        assert!(Arc::ptr_eq(&held, &same), "同 oid 应复用同一把锁");
+        let _guard = held.lock().await;
+        assert!(same.try_lock().is_err(), "同一 oid 的锁必须互斥");
+        drop(_guard);
+        assert_eq!(store.put_locks.lock().await.len(), 1);
+
+        let other = store.oid_lock(&other_oid).await;
+        assert_eq!(store.put_locks.lock().await.len(), 2);
+        drop(other);
+
+        // first_oid 仍被 held/same 强引用，只有 other_oid 的条目失效并应在下次取锁时清理。
+        let third = store.oid_lock(&third_oid).await;
+        let locks = store.put_locks.lock().await;
+        assert_eq!(locks.len(), 2, "失效条目应在取锁时清理");
+        assert!(locks.contains_key(&first_oid));
+        assert!(locks.contains_key(&third_oid));
+        assert!(!locks.contains_key(&other_oid));
+        drop(locks);
+        drop(third);
+        drop(same);
+        drop(held);
+
+        // 全部释放后，再取新锁会清掉旧条目。
+        let fresh = store.oid_lock(&other_oid).await;
+        let locks = store.put_locks.lock().await;
+        assert_eq!(locks.len(), 1, "全部释放后的旧条目应被清理");
+        assert!(locks.contains_key(&other_oid));
+        drop(locks);
+        drop(fresh);
+    }
+
+    #[tokio::test]
     async fn given_move_conflict_with_object_visible_when_put_then_idempotent_and_tmp_removed() {
-        let dir = TempDir::new();
+        let dir = TempDir::new("netdisk-lfs-cas");
         let contents = b"conflict with winner".to_vec();
         let (oid, source) = fixture(&dir, &contents).await;
         let blob = MemoryBlob::default();
@@ -521,7 +543,7 @@ mod tests {
 
     #[tokio::test]
     async fn given_move_conflict_without_object_when_put_then_backend_error_and_tmp_removed() {
-        let dir = TempDir::new();
+        let dir = TempDir::new("netdisk-lfs-cas");
         let contents = b"conflict without winner".to_vec();
         let (oid, source) = fixture(&dir, &contents).await;
         let blob = MemoryBlob::default();
@@ -537,14 +559,14 @@ mod tests {
 
     #[tokio::test]
     async fn given_object_vanishes_after_stat_when_fetch_then_not_found_and_dest_removed() {
-        let dir = TempDir::new();
+        let dir = TempDir::new("netdisk-lfs-cas");
         let contents = b"vanishing object".to_vec();
         let (oid, source) = fixture(&dir, &contents).await;
         let blob = MemoryBlob::default();
         let store = CasStore::new(blob.clone(), "/apps/bdpan/lfs", "/apps/bdpan/lfs/tmp");
         store.put(&oid, &source).await.expect("先写入对象");
         blob.inner.missing_next_get.store(true, Ordering::SeqCst);
-        let dest = dir.join("out.bin");
+        let dest = dir.path().join("out.bin");
 
         let err = store.fetch(&oid, &dest).await.expect_err("下载阶段对象消失应报 NotFound");
 
