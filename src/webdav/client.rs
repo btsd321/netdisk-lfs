@@ -643,6 +643,17 @@ impl WebdavClient {
                 }
                 if let Some(expected_body) = expected_body {
                     if written < expected_body {
+                        if let (Some(expected), Some(remote)) = (expected_size, remote_size)
+                            && expected != remote
+                        {
+                            return Err(WebdavError::Unexpected {
+                                operation: "GET",
+                                path: path.to_owned(),
+                                detail: format!(
+                                    "206 响应体只写入 {written} 字节，且远端大小 {remote} 与期望的 {expected} 字节不符"
+                                ),
+                            });
+                        }
                         return Err(WebdavError::Incomplete {
                             operation: "GET",
                             path: path.to_owned(),

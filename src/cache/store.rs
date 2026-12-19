@@ -20,11 +20,13 @@
 //! [`Cache::evictions_total`]）供 `/metrics` 观测：只做 `Relaxed` 累加，不参与任何
 //! 决策，也不改变命中/驱逐的既有语义。
 
+use std::collections::HashSet;
 use std::future::Future;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::SystemTime;
 
 use tokio::fs;
 use tokio::sync::Mutex as AsyncMutex;
@@ -41,8 +43,9 @@ use crate::store::{Oid, StoreError};
 /// 分片把内存与复杂度都固定住，代价只有「极少数不相关 oid 互相等一下」。
 const SHARDS: usize = 256;
 
-/// 中转文件名序号：`Transient` 结果会一直活到响应体发送完毕，同一 oid 的并发请求
-/// 绝不能共用同一个中转文件——后到的 `fetch` 会截断前一个正在流式发送的文件。
+/// 响应私有中转文件的名字序号：`Transient` 结果会一直活到响应体发送完毕，交出前
+/// 会把固定 `.part` rename 成带序号的名字，避免同一 oid 的下一次下载复用正在发送
+/// 的路径。
 ///
 /// 序号只保证进程内唯一；崩溃残留由启动扫描按「超龄 1 小时」清除，数量上限是
 /// 进程生命周期内的请求数，不会无限堆积。
@@ -101,6 +104,8 @@ struct Inner {
     index: Mutex<LruIndex>,
     /// 按 oid 分片的单飞锁。
     shards: Box<[AsyncMutex<()>]>,
+    /// 正在下载的中转文件（含对应分片 sidecar），预算淘汰时跳过这些活动路径。
+    active_parts: Mutex<HashSet<PathBuf>>,
     /// `false` 表示启动扫描失败、降级为直通：不读不写缓存，只把对象下载到临时文件。
     enabled: bool,
     /// [`Cache::get`] 命中次数（观测用，详见 [`Cache::hits_total`]）。
@@ -167,6 +172,7 @@ impl Cache {
                 max_bytes: config.max_bytes,
                 index: Mutex::new(index),
                 shards,
+                active_parts: Mutex::new(HashSet::new()),
                 enabled,
                 hits: AtomicU64::new(0),
                 misses: AtomicU64::new(0),
@@ -314,7 +320,9 @@ impl Cache {
     /// 同一条路径跨请求复用：下一次未命中时 `fetch` 看到的是上次保留的 `.part`，
     /// 后端可从它的长度续传。只有 [`StoreError::is_resumable`] 为真的失败会保留
     /// `.part`；其它失败（404、哈希不符、损坏清单、永久 4xx 等）立即删除，避免脏
-    /// 前缀被下次请求复用。`.part` 永远不会进入缓存索引或当命中返回。
+    /// 前缀被下次请求复用。`.part` 永远不会进入缓存索引或当命中返回。保留的
+    /// `.part` 与 sidecar 计入缓存预算：超出时按 mtime 先淘汰最旧 partial，仍超
+    /// 预算再按 LRU 淘汰完整对象。
     ///
     /// # Errors
     /// `fetch` 的失败原样返回（后端错误、哈希不符、IO 失败）。不可续传失败不留中转
@@ -357,14 +365,19 @@ impl Cache {
                 fallback
             },
         };
+        let active = ActivePartGuard::new(Arc::clone(&self.inner), part.clone());
         let guard = PartFile::new(part.clone());
         if let Err(error) = fetch(part.clone()).await {
             if error.is_resumable() {
                 // 可续传失败：保留 `.part` 给下一次请求续传，解除守卫的 Drop 删除。
                 guard.keep();
+                // 当前请求不再活跃；保留的 partial 计入预算，超限时按最旧淘汰。
+                drop(active);
+                self.enforce_partial_budget().await;
             }
             return Err(error);
         }
+        drop(active);
         let size = fs::metadata(&part).await.map_err(|error| StoreError::io(&part, error))?.len();
 
         // 降级模式：不建索引，直接把中转文件交出去（由调用方在响应结束后删除）。
@@ -430,7 +443,7 @@ impl Cache {
         if !self.inner.enabled {
             return report;
         }
-        // 预算被调小、或旧版本留下了过量对象时，这里一次性收敛到预算之内。
+        // 预算被调小或磁盘上存在超出预算的对象时，这里一次性收敛到预算之内。
         let victims = {
             let mut index = self.index();
             collect_over_budget(&mut index, self.inner.max_bytes)
@@ -440,11 +453,85 @@ impl Cache {
         report
     }
 
+    /// 可续传失败后约束保留的 `.part`/sidecar 体积：把这些未完成文件计入缓存预算，
+    /// 先按 mtime 从最旧开始淘汰 partial，仍超预算时再按 LRU 淘汰完整对象。
+    ///
+    /// 正在下载的活动 partial 不参与淘汰；扫描或删除失败只告警，不能影响请求错误
+    /// 的传播。降级模式扫描 [`transient_dir`]，正常模式扫描缓存根目录。
+    async fn enforce_partial_budget(&self) {
+        let root = if self.inner.enabled { self.inner.root.clone() } else { transient_dir() };
+        let mut parts = match sweep::scan_parts(&root).await {
+            Ok(parts) => parts,
+            Err(error) => {
+                tracing::warn!(
+                    dir = %root.display(),
+                    error = %error,
+                    "扫描保留的下载中转文件失败，本次不做预算收敛"
+                );
+                return;
+            },
+        };
+        let active = self.active_part_paths();
+        parts.retain(|part| !active.contains(&part.path));
+        let mut used = self.used_bytes();
+        for part in &parts {
+            used = used.saturating_add(part.size);
+        }
+        let max_bytes = self.inner.max_bytes;
+        parts.sort_by_key(|part| part.modified.unwrap_or(SystemTime::UNIX_EPOCH));
+        for part in parts {
+            if used <= max_bytes {
+                break;
+            }
+            match fs::remove_file(&part.path).await {
+                Ok(()) => {
+                    used = used.saturating_sub(part.size);
+                    tracing::debug!(
+                        path = %part.path.display(),
+                        size = part.size,
+                        "缓存预算淘汰保留的下载中转文件"
+                    );
+                },
+                Err(error) if error.kind() == ErrorKind::NotFound => {
+                    used = used.saturating_sub(part.size);
+                },
+                Err(error) => tracing::warn!(
+                    path = %part.path.display(),
+                    error = %error,
+                    "删除超预算的下载中转文件失败，留给启动扫描"
+                ),
+            }
+        }
+        if used <= max_bytes {
+            return;
+        }
+        let victims = {
+            let mut index = self.index();
+            let mut victims = Vec::new();
+            while used > max_bytes {
+                let Some((victim, size)) = index.oldest() else {
+                    break;
+                };
+                index.remove(&victim);
+                used = used.saturating_sub(size);
+                victims.push((victim, size));
+            }
+            victims
+        };
+        self.unlink(victims).await;
+    }
+
+    /// 当前活动的下载中转路径快照（包含对应分片 sidecar）。
+    fn active_part_paths(&self) -> HashSet<PathBuf> {
+        self.inner.active_parts.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone()
+    }
+
     /// 可续传的固定中转文件路径：正常模式与最终对象同目录（同目录 `rename` 原子），
     /// 降级/回退模式落到 [`transient_dir`] 专用子目录，由启动清理覆盖。
     ///
-    /// 固定名字是为了让可续传失败保留的 `.part` 在下一次请求中被复用；成功或交出
-    /// 文件前会 rename 成带序号的名字，避免正在发送的 `Transient` 文件与新下载冲突。
+    /// 固定名字是为了让可续传失败保留的 `.part` 在下一次请求中被复用。可入缓存时
+    /// `fetch_once` 把它 rename 为最终对象路径；只有降级、超预算或入缓存失败交出
+    /// `Transient` 文件时，才 rename 成带序号的名字，避免正在发送的文件与新下载冲突。
     fn resume_part_path(&self, oid: &Oid) -> PathBuf {
         if self.inner.enabled {
             self.path(oid).with_extension(PART_EXTENSION)
@@ -460,7 +547,7 @@ impl Cache {
 
     /// 把已完成的中转文件改名为本次响应私有的唯一文件并交出所有权。
     ///
-    /// 固定 `.part` 名字会在下一个同 oid 请求里被复用；`Transient` 结果却会一直活到
+    /// 固定 `.part` 名字会在下一个同 oid 请求里被复用；`Transient` 结果会一直活到
     /// 响应体发送完毕，因此必须先 rename 到带序号的名字，不能把固定路径直接交出去。
     async fn hand_over(&self, guard: PartFile) -> CachedFile {
         let source = guard.path().to_path_buf();
@@ -542,11 +629,11 @@ fn collect_over_budget(index: &mut LruIndex, max_bytes: u64) -> Vec<(Oid, u64)> 
 /// 下载中转文件的守卫。
 ///
 /// 成功路径上 `rename` 把文件移走，之后 Drop 只是删一个不存在的路径（NotFound 静默）；
-/// 不可续传失败或 future 被取消（客户端断连）时由 Drop 尽力删除；可续传失败显式
-/// [`keep`](Self::keep) 解除删除以保留 `.part`。删不掉可以放心留给启动扫描：中转文件
-/// 都带 `.part` 后缀、数量受请求量约束，启动清理会删掉超龄的残留。这里不在 Drop 里做
-/// IO 等待——中转文件只在本请求内部使用，不存在 B5 上传缓冲那种「句柄被延迟关闭」的
-/// 竞态，因此不需要 `spawn_blocking` 重试。
+/// 不可续传失败或 future 被取消（客户端断连）时由 Drop 尽力删除 `.part` 和对应分片
+/// sidecar；可续传失败显式 [`keep`](Self::keep) 解除删除以保留它们。删不掉可以放心
+/// 留给启动扫描：中转文件都带 `.part` 后缀、数量受请求量约束，启动清理会删掉超龄的
+/// 残留。这里不在 Drop 里做 IO 等待——中转文件只在本请求内部使用，不存在 B5 上传
+/// 缓冲那种「句柄被延迟关闭」的竞态，因此不需要 `spawn_blocking` 重试。
 struct PartFile {
     /// 中转文件路径。
     path: PathBuf,
@@ -588,14 +675,57 @@ impl Drop for PartFile {
         if !self.armed {
             return;
         }
-        match std::fs::remove_file(&self.path) {
-            Ok(()) => {},
-            Err(error) if error.kind() == ErrorKind::NotFound => {},
-            Err(error) => tracing::warn!(
-                path = %self.path.display(),
-                error = %error,
-                "清理下载中转文件失败，留给启动扫描"
-            ),
+        remove_part_file(&self.path, "清理下载中转文件失败，留给启动扫描");
+        remove_part_file(&retained_sidecar_path(&self.path), "清理分片 sidecar 失败，留给启动扫描");
+    }
+}
+
+/// 删除一个下载中转文件；不存在静默，其它失败只告警并留给启动扫描。
+fn remove_part_file(path: &Path, message: &'static str) {
+    match std::fs::remove_file(path) {
+        Ok(()) => {},
+        Err(error) if error.kind() == ErrorKind::NotFound => {},
+        Err(error) => tracing::warn!(path = %path.display(), error = %error, "{}", message),
+    }
+}
+
+/// 与 `CasStore` 约定一致的分片 sidecar 路径：中转文件名追加 `.chunks.part`。
+fn retained_sidecar_path(part: &Path) -> PathBuf {
+    let mut path = part.as_os_str().to_os_string();
+    path.push(".chunks.part");
+    PathBuf::from(path)
+}
+
+/// 活动下载的路径守卫：登记当前请求使用的 `.part` 与 sidecar，避免预算淘汰误删
+/// 正在进行的下载；离开作用域（含 future 取消）时从活动集合移除。
+struct ActivePartGuard {
+    /// 共享缓存状态。
+    inner: Arc<Inner>,
+    /// 当前中转文件路径。
+    part: PathBuf,
+    /// 当前分片 sidecar 路径。
+    sidecar: PathBuf,
+}
+
+impl ActivePartGuard {
+    /// 登记一个活动下载路径。
+    fn new(inner: Arc<Inner>, part: PathBuf) -> Self {
+        let sidecar = retained_sidecar_path(&part);
+        {
+            let mut active =
+                inner.active_parts.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            active.insert(part.clone());
+            active.insert(sidecar.clone());
         }
+        Self { inner, part, sidecar }
+    }
+}
+
+impl Drop for ActivePartGuard {
+    fn drop(&mut self) {
+        let mut active =
+            self.inner.active_parts.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        active.remove(&self.part);
+        active.remove(&self.sidecar);
     }
 }

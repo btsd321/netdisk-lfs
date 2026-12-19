@@ -432,6 +432,25 @@ async fn given_206_body_shorter_than_content_range_when_get_then_incomplete_and_
     assert!(!err.is_retryable());
     assert!(err.is_resumable());
     assert_eq!(server.requests().len(), 1);
+    let content = tokio::fs::read(&dest).await.expect("读取下载结果");
+    assert_eq!(content, b"012345678".to_vec(), "短 206 必须保留已落盘的前缀供续传");
+}
+
+#[tokio::test]
+async fn given_short_206_with_remote_size_mismatch_when_get_then_unexpected() {
+    let server = FakeServer::start(|_| range_response("bytes 5-9/10", b"5678".to_vec())).await;
+    let temp = TempDir::new("short-range-remote-mismatch");
+    let dest = temp.path().join("object.part");
+    tokio::fs::write(&dest, b"01234").await.expect("写残余内容");
+    let client = client_for(&server, "/dav");
+
+    let err = client
+        .get_file("/objects/obj", &dest, Some(11))
+        .await
+        .expect_err("远端大小与期望不符时短 206 应报永久响应错误");
+
+    assert!(matches!(err, WebdavError::Unexpected { .. }), "实际错误：{err}");
+    assert!(!err.is_resumable());
 }
 
 #[tokio::test]

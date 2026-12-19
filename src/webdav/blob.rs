@@ -166,7 +166,7 @@ fn downloaded_result(
     total_bytes: u64,
     remote_size: Option<u64>,
 ) -> Result<(), BlobError> {
-    if total_bytes < expected_size {
+    if total_bytes < expected_size && remote_size.is_none_or(|size| size == expected_size) {
         return Err(interrupted(WebdavError::Incomplete {
             operation: "GET",
             path: path.to_owned(),
@@ -203,7 +203,8 @@ fn downloaded_result(
 /// 报告的远端大小也等于期望值」才算完成；其余情况（短了、长了、远端大小缺失或
 /// 不一致）都按永久后端错误返回，绝不把越界或损坏的本地文件当成功。
 ///
-/// 不删除、不截断本地文件：未来上层续传可以在失败后继续复用已有前缀。
+/// 本函数只判定是否完成，不删除、不截断本地文件；非完成时的 416 返回永久后端错误，
+/// 是否保留本地文件由上层按错误分类决定。
 async fn range_result(
     path: &str,
     dest: &Path,
@@ -578,7 +579,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn given_short_200_when_get_file_then_interrupted_with_prefix_kept() {
+    async fn given_short_200_with_smaller_remote_size_when_get_file_then_backend_error() {
         let server = FakeServer::start(|recorded| {
             if recorded.method == "GET" {
                 bytes_response(StatusCode::OK, b"hello")
@@ -593,8 +594,8 @@ mod tests {
 
         let err = store.get_file("/objects/oid", &dest, 11).await.expect_err("短 200 不能当成功");
 
-        assert!(matches!(err, BlobError::Interrupted { .. }), "实际错误：{err}");
-        assert!(matches!(webdav_source(&err), WebdavError::Incomplete { .. }), "实际错误：{err}");
+        assert!(matches!(err, BlobError::Backend { .. }), "实际错误：{err}");
+        assert!(matches!(webdav_source(&err), WebdavError::Unexpected { .. }), "实际错误：{err}");
         assert_eq!(std::fs::read(&dest).expect("读取下载结果"), b"hello");
     }
 
