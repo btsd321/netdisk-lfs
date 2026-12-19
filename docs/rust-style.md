@@ -192,16 +192,16 @@ tokio 的规则只有一条：**在 async 函数里不许做阻塞操作**，否
 
 ## 9. 资源与 IO
 
-- 4 GiB 级对象**全程流式**，禁止 `fs::read` 整文件进内存；用 `BufReader` + 8 KiB~64 KiB 缓冲。
+- 大对象（含 >64 GiB 的逻辑分片对象）**全程流式**，禁止 `fs::read` 整文件进内存；用 `BufReader` + 8 KiB~64 KiB 缓冲。
 - 需要清理的临时资源，用 RAII guard（`struct TempPath(PathBuf)` + `Drop` 删文件）；异步清理不要依赖 `Drop` 做 I/O，改用显式 `async fn cleanup()`。
 - 落盘写完后是否 `fsync` 取决于需求：缓存目录不需要，上传中转文件在 `mv` 前不需要（网盘侧才是真相源）。
 
 ## 10. 测试
 
 - 单元测试写在同文件 `#[cfg(test)] mod tests`，只测本模块；
-- 集成测试放 `tests/`，跨模块、走 HTTP 或文件系统；
+- 跨模块/存储契约与配置测试放 `tests/unit/`，HTTP/路由端到端测试放 `tests/integration/`，真实后端验收放 `tests/live/`（`#[ignore]` + 环境变量门禁）；共享 helper 与 fake 在 `tests/common/`，目录约定见 `tests/README.md`；
 - 异步测试用 `#[tokio::test]`；
-- **任何测试都不许访问真实网盘**：`bdpan` 用 shell 脚本桩（`tests/fixtures/bdpan`）或 `FakeStore` 替代；
+- **任何测试都不许访问真实网盘/OpenList**：`bdpan` 用 shell 脚本桩（`tests/common/fixtures/bdpan`），后端用 `FakeBlobStore`、`FakeWebdav` 或 `FakeStore` 替代；
 - 测试命名 `given_<前提>_when_<动作>_then_<结果>`；
 - 失败路径必须有测试：哈希不符、超限、对象不存在、`bdpan` 超时。
 
