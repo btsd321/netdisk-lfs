@@ -29,8 +29,8 @@ pub use config::{
     RegistrationPolicy, Role, RuntimeEnv, ServerConfig, StorageConfig, UserConfig,
 };
 pub use http::{
-    ApiError, AppState, BdpanProbe, BdpanState, PROBE_TIMEOUT, PROBE_TTL, SESSION_COOKIE_NAME,
-    SessionId, SessionStore, router,
+    ApiError, AppState, BackendKind, BackendState, BdpanProbe, PROBE_TIMEOUT, PROBE_TTL,
+    ProbeFuture, SESSION_COOKIE_NAME, SessionId, SessionStore, StorageProbe, WebdavProbe, router,
 };
 pub use logging::init as init_logging;
 pub use store::{

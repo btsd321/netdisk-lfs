@@ -7,7 +7,7 @@
 //! 分工：`auth` 负责认证与角色，`login` 负责浏览器登录页/登录/退出，`account` 与
 //! `admin` 负责自身账户页与管理员账户管理（JSON API + HTML 页），`layout` 负责页面
 //! 外壳与唯一一份内联样式，`html` 负责转义/表单解析/响应构造，`error` 负责统一
-//! 错误体与状态码映射，`batch` 负责批量协商，`health` 负责 `bdpan` 探活与降级
+//! 错误体与状态码映射，`batch` 负责批量协商，`health` 负责存储后端探活与降级
 //! 判定，`metrics` 负责 Prometheus 文本。
 //! 本文件只做装配与请求级横切（span、request id）。
 
@@ -53,7 +53,10 @@ mod transfer;
 use limits::{LOGIN_WINDOW, REGISTRATION_WINDOW, SlidingWindowLimiter};
 
 pub use error::ApiError;
-pub use health::{BdpanProbe, BdpanState, PROBE_TIMEOUT, PROBE_TTL};
+pub use health::{
+    BackendKind, BackendState, BdpanProbe, PROBE_TIMEOUT, PROBE_TTL, ProbeFuture, StorageProbe,
+    WebdavProbe,
+};
 // 会话基础设施：登录端点（L2）与会话认证共用同一套 id/Cookie/HTTPS 判定，避免各写
 // 一份导致「登录时带 Secure、清除时不带」这类不一致。
 pub use session::{
@@ -114,7 +117,7 @@ pub(crate) const REQUEST_ID_HEADER: &str = "x-request-id";
 /// 进程内请求序号，与毫秒时间戳拼成可排序的 request id。
 static REQUEST_SEQ: AtomicU64 = AtomicU64::new(0);
 
-/// 请求处理共享状态：存储后端、已校验的配置、本地读缓存与 `bdpan` 探活器。
+/// 请求处理共享状态：存储后端、已校验的配置、本地读缓存与存储后端探活器。
 ///
 /// 都是轻量句柄（`Arc` / 内部 `Arc` 的 `Cache`），handler 随便 clone；配置与后端在
 /// 启动后不可变，认证、batch、传输与探活读的都是同一份快照。
@@ -123,9 +126,12 @@ pub struct AppState {
     store: Arc<dyn ObjectStore>,
     config: Arc<Config>,
     cache: Cache,
-    /// `/healthz` 的 `bdpan` 探活器；`None` 表示未注入（嵌入用法/测试），此时
+    /// `/healthz` 的存储后端探活器；`None` 表示未注入（嵌入用法/测试），此时
     /// `/healthz` 按不可用报降级，不谎报健康。
-    probe: Option<Arc<BdpanProbe>>,
+    probe: Option<Arc<dyn StorageProbe>>,
+    /// 当前存储后端种类，用于 `/healthz` 的 `backend_kind`。注入探活器时由
+    /// [`StorageProbe::backend_kind`] 同步；未注入时保持当前分支的默认后端。
+    backend_kind: BackendKind,
     /// SQLite 账户库；`None` 表示未接入（嵌入用法/既有测试），此时认证只查
     /// `[auth.users]`，`/account/*` 一律 503。
     accounts: Option<Arc<UserStore>>,
@@ -155,6 +161,7 @@ impl AppState {
             config,
             cache,
             probe: None,
+            backend_kind: BackendKind::Bdpan,
             accounts: None,
             sessions: Arc::new(SessionStore::new()),
             login_limits: Arc::new(SlidingWindowLimiter::new(LOGIN_WINDOW)),
@@ -164,7 +171,7 @@ impl AppState {
 
     /// 在已装配的 state 上注入账户库；`main` 的启动路径用这个。
     ///
-    /// 与 [`Self::with_bdpan_probe`] 一样是可选注入：不注入时认证退回「只认
+    /// 与 [`Self::with_storage_probe`] 一样是可选注入：不注入时认证退回「只认
     /// `[auth.users]`」的旧行为，既有测试与嵌入用法不需要改。
     pub fn with_account_store(mut self, users: Arc<UserStore>) -> Self {
         self.accounts = Some(users);
@@ -180,11 +187,15 @@ impl AppState {
         Self::new(store, config).with_account_store(users)
     }
 
-    /// 注入 `bdpan` 探活器；`main` 在启动时接上它，`/healthz` 才会真的探测登录态。
+    /// 注入存储后端探活器；`main` 在启动时接上它，`/healthz` 才会真的探测后端。
     ///
-    /// 不放进构造函数：探活要真起 `bdpan` 子进程，只有真正对外服务的进程（`main`）
-    /// 才应该有这个副作用；测试与嵌入用法默认不探测。
-    pub fn with_bdpan_probe(mut self, probe: Arc<BdpanProbe>) -> Self {
+    /// `backend_kind` 从探活器自身取得并同步到 state，避免响应体里的 `backend_kind`
+    /// 与探活实现不一致；当前 `main` 注入 `bdpan` 探活器，因此上报 `bdpan`。
+    ///
+    /// 不放进构造函数：探活要真起 `bdpan` 子进程或发 WebDAV 请求，只有真正对外服务
+    /// 的进程（`main`）才应该有这个副作用；测试与嵌入用法默认不探测。
+    pub fn with_storage_probe(mut self, probe: Arc<dyn StorageProbe>) -> Self {
+        self.backend_kind = probe.backend_kind();
         self.probe = Some(probe);
         self
     }
@@ -207,9 +218,14 @@ impl AppState {
         &self.cache
     }
 
-    /// `bdpan` 探活器；未注入时为 `None`。
-    pub fn bdpan_probe(&self) -> Option<&BdpanProbe> {
+    /// 存储后端探活器；未注入时为 `None`。
+    pub fn storage_probe(&self) -> Option<&dyn StorageProbe> {
         self.probe.as_deref()
+    }
+
+    /// 当前存储后端种类（`/healthz` 的 `backend_kind`）。
+    pub fn backend_kind(&self) -> BackendKind {
+        self.backend_kind
     }
 
     /// 账户库；未接入时为 `None`（此时 `/account/*` 返回 503，认证只查配置）。
