@@ -23,9 +23,9 @@ use axum::http::{HeaderMap, HeaderValue, Method, Request, StatusCode};
 use http_body_util::BodyExt;
 use netdisk_lfs::store::StoreFuture;
 use netdisk_lfs::{
-    AccountsConfig, AppState, AuthConfig, Cache, CacheConfig, Config, FakeStore, ObjectMeta,
-    ObjectStore, Oid, Quota, Role, RuntimeEnv, ServerConfig, StorageConfig, StoreError, UserConfig,
-    router, transient_dir,
+    AccountsConfig, AppState, AuthConfig, BdpanConfig, Cache, CacheConfig, Config, FakeStore,
+    ObjectMeta, ObjectStore, Oid, Quota, Role, RuntimeEnv, ServerConfig, StorageBackend,
+    StorageConfig, StoreError, UserConfig, router, transient_dir,
 };
 use tower::ServiceExt;
 
@@ -169,6 +169,7 @@ impl TestApp {
     }
 }
 
+/// 构造缓存测试用配置：存储段沿用 bdpan 占位配置并指定缓存预算。
 fn test_config(data_dir: &Path, cache_max_bytes: u64) -> Config {
     let mut auth_users = BTreeMap::new();
     for (name, role) in USERS {
@@ -183,13 +184,18 @@ fn test_config(data_dir: &Path, cache_max_bytes: u64) -> Config {
             public_base: String::new(),
         },
         storage: StorageConfig {
-            objects_root: "/apps/bdpan/lfs".to_owned(),
-            tmp_root: "/apps/bdpan/lfs/tmp".to_owned(),
-            bdpan_bin: "/bin/true".into(),
+            backend: StorageBackend::Bdpan,
             max_object_bytes: MAX_OBJECT_BYTES,
-            max_bdpan_procs: 1,
-            bdpan_timeout_secs: 300,
-            bdpan_min_throughput_bytes_per_sec: 102_400,
+            chunk_size_bytes: 2_147_483_648,
+            bdpan: Some(BdpanConfig {
+                objects_root: "/apps/bdpan/lfs".to_owned(),
+                tmp_root: "/apps/bdpan/lfs/tmp".to_owned(),
+                bdpan_bin: "/bin/true".into(),
+                max_bdpan_procs: 1,
+                bdpan_timeout_secs: 300,
+                bdpan_min_throughput_bytes_per_sec: 102_400,
+            }),
+            webdav: None,
         },
         cache: CacheConfig { dir: data_dir.join("cache"), max_bytes: cache_max_bytes },
         accounts: AccountsConfig { db: data_dir.join("accounts.db"), ..AccountsConfig::default() },

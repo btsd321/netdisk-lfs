@@ -18,9 +18,9 @@ use axum::body::Body;
 use axum::http::{HeaderMap, Method, Request, StatusCode, header};
 use http_body_util::BodyExt;
 use netdisk_lfs::{
-    AccountError, AccountsConfig, AppState, AuthConfig, CacheConfig, Config, FakeStore,
-    ObjectStore, Role, RuntimeEnv, ServerConfig, StorageConfig, UserConfig, UserStatus, UserStore,
-    hash_password, router,
+    AccountError, AccountsConfig, AppState, AuthConfig, BdpanConfig, CacheConfig, Config,
+    FakeStore, ObjectStore, Role, RuntimeEnv, ServerConfig, StorageBackend, StorageConfig,
+    UserConfig, UserStatus, UserStore, hash_password, router,
 };
 use serde_json::{Value, json};
 use tower::ServiceExt;
@@ -140,6 +140,7 @@ fn shared_hash(password: &str) -> String {
     hash_password(password).expect("哈希应成功")
 }
 
+/// 构造管理员测试用配置：存储段沿用 bdpan 占位配置，账户库指向给定路径。
 fn base_config(db: PathBuf) -> Config {
     Config {
         server: ServerConfig {
@@ -147,13 +148,18 @@ fn base_config(db: PathBuf) -> Config {
             public_base: String::new(),
         },
         storage: StorageConfig {
-            objects_root: "/apps/bdpan/lfs".to_owned(),
-            tmp_root: "/apps/bdpan/lfs/tmp".to_owned(),
-            bdpan_bin: "/bin/true".into(),
+            backend: StorageBackend::Bdpan,
             max_object_bytes: 0,
-            max_bdpan_procs: 1,
-            bdpan_timeout_secs: 300,
-            bdpan_min_throughput_bytes_per_sec: 102_400,
+            chunk_size_bytes: 2_147_483_648,
+            bdpan: Some(BdpanConfig {
+                objects_root: "/apps/bdpan/lfs".to_owned(),
+                tmp_root: "/apps/bdpan/lfs/tmp".to_owned(),
+                bdpan_bin: "/bin/true".into(),
+                max_bdpan_procs: 1,
+                bdpan_timeout_secs: 300,
+                bdpan_min_throughput_bytes_per_sec: 102_400,
+            }),
+            webdav: None,
         },
         cache: CacheConfig { dir: std::env::temp_dir(), max_bytes: 0 },
         accounts: AccountsConfig { db, ..AccountsConfig::default() },

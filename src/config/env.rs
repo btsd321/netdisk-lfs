@@ -12,6 +12,8 @@ use crate::config::error::ConfigError;
 pub(crate) const BDPAN_BIN: &str = "BDPAN_BIN";
 /// 配置文件路径（TOML）的变量名：`--config` 未给出时的来源。
 pub const NETDISK_LFS_CONFIG: &str = "NETDISK_LFS_CONFIG";
+/// WebDAV 口令的环境变量名；优先级为进程环境 > `.env` > TOML 的 `password`。
+pub const NETDISK_LFS_WEBDAV_PASSWORD: &str = "NETDISK_LFS_WEBDAV_PASSWORD";
 pub(crate) const NETDISK_LFS_DATA_DIR: &str = "NETDISK_LFS_DATA_DIR";
 pub(crate) const NETDISK_LFS_ENV: &str = "NETDISK_LFS_ENV";
 

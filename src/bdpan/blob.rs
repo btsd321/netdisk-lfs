@@ -6,7 +6,7 @@
 use std::path::Path;
 
 use crate::bdpan::{BdpanClient, BdpanError};
-use crate::config::StorageConfig;
+use crate::config::BdpanConfig;
 use crate::store::{BlobError, BlobFuture, BlobStore, Overwrite, Quota};
 
 /// 基于 `bdpan` CLI 的原始文件存储。
@@ -21,8 +21,8 @@ impl BdpanBlobStore {
         Self { client }
     }
 
-    /// 从 `[storage]` 配置构造。
-    pub fn from_storage(storage: &StorageConfig) -> Self {
+    /// 从 `[storage.bdpan]` 段构造。
+    pub fn from_storage(storage: &BdpanConfig) -> Self {
         Self::new(BdpanClient::from_storage(storage))
     }
 

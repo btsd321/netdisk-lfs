@@ -16,8 +16,10 @@ use std::sync::Arc;
 use clap::Parser;
 use netdisk_lfs::http::upload_dir;
 use netdisk_lfs::{
-    AccountError, AppState, BdpanProbe, BdpanStore, Cache, Config, ConfigError, EnvSource,
-    ObjectStore, UserStore, init_logging, router, transient_dir,
+    AccountError, AppState, BdpanBlobStore, BdpanProbe, BlobStore, Cache, CasStore, ChunkSizeError,
+    Config, ConfigError, EnvSource, ObjectStore, PROBE_TTL, StorageBackend, StorageConfig,
+    StorageProbe, UserStore, WebdavBlobStore, WebdavClient, WebdavError, WebdavProbe, init_logging,
+    router, transient_dir,
 };
 use tokio::net::TcpListener;
 use tracing::info;
@@ -81,11 +83,9 @@ fn bootstrap() -> Result<Startup, StartupError> {
         listen = %config.server.listen,
         public_base = %config.server.public_base,
         runtime_env = %config.runtime_env,
-        objects_root = %config.storage.objects_root,
-        tmp_root = %config.storage.tmp_root,
-        bdpan_bin = %config.storage.bdpan_bin.display(),
+        backend = %config.storage.backend,
         max_object_bytes = config.storage.max_object_bytes,
-        max_bdpan_procs = config.storage.max_bdpan_procs,
+        chunk_size_bytes = config.storage.chunk_size_bytes,
         cache_dir = %config.cache.dir.display(),
         cache_max_bytes = config.cache.max_bytes,
         data_dir = %data_dir,
@@ -95,6 +95,29 @@ fn bootstrap() -> Result<Startup, StartupError> {
         default_role = %config.accounts.default_role,
         "配置加载完成"
     );
+    if let Some(bdpan) = &config.storage.bdpan {
+        info!(
+            objects_root = %bdpan.objects_root,
+            tmp_root = %bdpan.tmp_root,
+            bdpan_bin = %bdpan.bdpan_bin.display(),
+            max_bdpan_procs = bdpan.max_bdpan_procs,
+            bdpan_timeout_secs = bdpan.bdpan_timeout_secs,
+            bdpan_min_throughput_bytes_per_sec = bdpan.bdpan_min_throughput_bytes_per_sec,
+            "bdpan 存储配置"
+        );
+    }
+    if let Some(webdav) = &config.storage.webdav {
+        info!(
+            url = %webdav.url,
+            username = %webdav.username,
+            objects_root = %webdav.objects_root,
+            tmp_root = %webdav.tmp_root,
+            max_requests = webdav.max_requests,
+            timeout_secs = webdav.timeout_secs,
+            min_throughput_bytes_per_sec = webdav.min_throughput_bytes_per_sec,
+            "webdav 存储配置（口令不入日志）"
+        );
+    }
     // 逐个打印用户与角色，便于核对权限配置；口令哈希不入日志。
     for (name, user) in &config.auth.users {
         tracing::debug!(user = %name, role = %user.role, "加载 LFS 用户凭据");
@@ -116,10 +139,17 @@ async fn run(startup: Startup) -> Result<(), StartupError> {
     let Startup { config, accounts, _lock } = startup;
     let addr = config.server.listen;
 
-    // 构造后端不触发任何子进程：`bdpan` 只在第一次真实读写时才被调用，
-    // 所以配置错误（如路径不可执行）不会在这里暴露，而是留给首个请求与
-    // 部署分支的 `whoami` 探活。
-    let store: Arc<dyn ObjectStore> = Arc::new(BdpanStore::from_storage(&config.storage));
+    // 构造后端不触发任何 IO：WebDAV 客户端只在首个请求/探活时发 HTTP，bdpan 只在
+    // 第一次真实读写时起子进程，配置错误由启动期配置校验提前拦截。
+    let selection = select_storage(&config.storage)?;
+    let probe = selection.probe;
+    let store = selection.store;
+    info!(
+        backend = %config.storage.backend,
+        backend_kind = probe.backend_kind().as_str(),
+        chunk_size_bytes = config.storage.chunk_size_bytes,
+        "存储后端已初始化"
+    );
 
     // 缓存启动清理：删除超龄 `.part` 残留、扫描目录重建索引、按预算收敛。
     // 三步都不返回错误（失败只降级为直通并记 warn）：缓存可随时清空、清空不影响
@@ -140,18 +170,17 @@ async fn run(startup: Startup) -> Result<(), StartupError> {
         "缓存启动扫描完成"
     );
 
-    // `bdpan` 探活器：自己的子进程与超时，给 `/healthz` 用。构造它不起子进程，
+    // 探活器：后端专用客户端与超时，给 `/healthz` 用。构造它不发请求/不起子进程，
     // 第一次探测发生在首个 `/healthz` 请求（或探针轮询）时。
-    let probe = BdpanProbe::from_storage(&config.storage);
     info!(
-        probe_ttl_secs = probe.ttl().as_secs(),
-        backend_kind = "bdpan",
-        "bdpan 探活已启用：/healthz 会按 TTL 复用 whoami 结论"
+        probe_ttl_secs = PROBE_TTL.as_secs(),
+        backend_kind = probe.backend_kind().as_str(),
+        "存储后端探活已启用：/healthz 会按 TTL 复用探活结论"
     );
 
     let state = AppState::with_cache(store, Arc::new(config), cache)
         .with_account_store(Arc::new(accounts))
-        .with_storage_probe(Arc::new(probe));
+        .with_storage_probe(probe);
 
     let listener =
         TcpListener::bind(addr).await.map_err(|source| StartupError::Bind { addr, source })?;
@@ -165,6 +194,65 @@ async fn run(startup: Startup) -> Result<(), StartupError> {
         .map_err(StartupError::Serve)?;
     info!("HTTP 服务已退出");
     Ok(())
+}
+
+/// 按配置选出的存储后端：对象存储句柄与其探活器。
+struct StorageSelection {
+    /// 业务读写使用的对象存储。
+    store: Arc<dyn ObjectStore>,
+    /// `/healthz` 使用的探活器；`backend_kind` 随探活器确定。
+    probe: Arc<dyn StorageProbe>,
+}
+
+/// 按 `storage.backend` 选择并构造对象存储与探活器。
+///
+/// 构造本身不接触后端：WebDAV 只建 HTTP 客户端与信号量，bdpan 只建子进程封装；
+/// 第一次请求或探活才真正触发 IO。
+fn select_storage(storage: &StorageConfig) -> Result<StorageSelection, StartupError> {
+    match storage.backend {
+        StorageBackend::Webdav => {
+            let webdav = storage.webdav.as_ref().ok_or_else(|| {
+                StartupError::Config(ConfigError::Invalid(
+                    "storage.backend = \"webdav\" 时需要 [storage.webdav] 段".to_owned(),
+                ))
+            })?;
+            let client_config = webdav.client_config();
+            let client = WebdavClient::new(client_config.clone())?;
+            let store = cas_store(
+                WebdavBlobStore::new(client),
+                &webdav.objects_root,
+                &webdav.tmp_root,
+                storage.chunk_size_bytes,
+            )?;
+            let probe = WebdavProbe::from_client_config(&client_config, &webdav.objects_root)?;
+            Ok(StorageSelection { store: Arc::new(store), probe: Arc::new(probe) })
+        },
+        StorageBackend::Bdpan => {
+            let bdpan = storage.bdpan.as_ref().ok_or_else(|| {
+                StartupError::Config(ConfigError::Invalid(
+                    "storage.backend = \"bdpan\" 时需要 [storage.bdpan] 段".to_owned(),
+                ))
+            })?;
+            let store = cas_store(
+                BdpanBlobStore::from_storage(bdpan),
+                &bdpan.objects_root,
+                &bdpan.tmp_root,
+                storage.chunk_size_bytes,
+            )?;
+            let probe = BdpanProbe::from_storage(bdpan);
+            Ok(StorageSelection { store: Arc::new(store), probe: Arc::new(probe) })
+        },
+    }
+}
+
+/// 用原始文件后端构造 `CasStore` 并应用配置的分片阈值。
+fn cas_store<B: BlobStore>(
+    blob: B,
+    objects_root: &str,
+    tmp_root: &str,
+    chunk_size_bytes: u64,
+) -> Result<CasStore<B>, ChunkSizeError> {
+    CasStore::new(blob, objects_root, tmp_root).with_chunk_size(chunk_size_bytes)
 }
 
 /// Ctrl+C 与 SIGTERM 都触发优雅退出：停止接收新请求，等在途请求结束。
@@ -293,6 +381,10 @@ enum StartupError {
     #[error(transparent)]
     Config(#[from] ConfigError),
     #[error(transparent)]
+    Webdav(#[from] WebdavError),
+    #[error(transparent)]
+    ChunkSize(#[from] ChunkSizeError),
+    #[error(transparent)]
     Accounts(#[from] AccountError),
     #[error("初始化 tracing 日志失败")]
     Logging(#[from] tracing_subscriber::util::TryInitError),
@@ -323,7 +415,11 @@ enum StartupError {
 
 #[cfg(test)]
 mod tests {
-    use super::{StartupError, acquire_locks};
+    use super::{StartupError, acquire_locks, cas_store, select_storage};
+    use netdisk_lfs::{
+        BackendKind, BdpanConfig, ChunkSizeError, StorageBackend, StorageConfig, WebdavBlobStore,
+        WebdavClient, WebdavConfig,
+    };
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicU32, Ordering};
 
@@ -335,6 +431,131 @@ mod tests {
             std::env::temp_dir().join(format!("netdisk-lfs-lock-{}-{seq}", std::process::id()));
         std::fs::create_dir_all(&dir).expect("建临时目录");
         dir
+    }
+
+    /// 构造只包含 `[storage.webdav]` 的测试配置；口令为占位值，构造过程不发请求。
+    fn webdav_storage() -> StorageConfig {
+        StorageConfig {
+            backend: StorageBackend::Webdav,
+            max_object_bytes: 0,
+            chunk_size_bytes: 4096,
+            bdpan: None,
+            webdav: Some(WebdavConfig {
+                url: "http://127.0.0.1:5244/dav".to_owned(),
+                username: "netdisk-lfs".to_owned(),
+                password: "test-password".to_owned(),
+                objects_root: "/".to_owned(),
+                tmp_root: "/tmp".to_owned(),
+                max_requests: 2,
+                timeout_secs: 300,
+                min_throughput_bytes_per_sec: 102_400,
+            }),
+        }
+    }
+
+    /// 构造只包含 `[storage.bdpan]` 的测试配置；`bdpan_bin` 为不存在的占位路径，构造不执行它。
+    fn bdpan_storage() -> StorageConfig {
+        StorageConfig {
+            backend: StorageBackend::Bdpan,
+            max_object_bytes: 0,
+            chunk_size_bytes: 4096,
+            bdpan: Some(BdpanConfig {
+                objects_root: "/apps/bdpan/lfs".to_owned(),
+                tmp_root: "/apps/bdpan/lfs/tmp".to_owned(),
+                bdpan_bin: PathBuf::from("/nonexistent/bdpan"),
+                max_bdpan_procs: 1,
+                bdpan_timeout_secs: 300,
+                bdpan_min_throughput_bytes_per_sec: 102_400,
+            }),
+            webdav: None,
+        }
+    }
+
+    /// 选择 webdav 后端时探活器种类为 webdav。
+    #[test]
+    fn given_webdav_storage_when_select_then_probe_kind_is_webdav() {
+        let selection = select_storage(&webdav_storage()).expect("webdav 配置应可构造");
+
+        assert_eq!(selection.probe.backend_kind(), BackendKind::Webdav);
+    }
+
+    /// 选择 bdpan 后端时探活器种类为 bdpan。
+    #[test]
+    fn given_bdpan_storage_when_select_then_probe_kind_is_bdpan() {
+        let selection = select_storage(&bdpan_storage()).expect("bdpan 配置应可构造");
+
+        assert_eq!(selection.probe.backend_kind(), BackendKind::Bdpan);
+    }
+
+    /// 分片阈值从配置传入 CasStore；0 会被构造期拒绝。
+    #[test]
+    fn given_chunk_size_when_building_cas_store_then_configured_threshold_applied() {
+        let client_config =
+            webdav_storage().webdav.as_ref().expect("测试配置应有 webdav 段").client_config();
+        let blob =
+            WebdavBlobStore::new(WebdavClient::new(client_config.clone()).expect("构造客户端"));
+
+        let store = cas_store(blob, "/", "/tmp", 4096).expect("非 0 分片阈值应成功");
+
+        assert_eq!(store.chunk_size_bytes(), 4096);
+        let zero_blob = WebdavBlobStore::new(WebdavClient::new(client_config).expect("构造客户端"));
+        let err = cas_store(zero_blob, "/", "/tmp", 0).expect_err("0 应被拒绝");
+        assert_eq!(err, ChunkSizeError);
+    }
+
+    /// 手工构造缺少当前后端段的配置时选择 helper 返回配置错误而非 panic。
+    #[test]
+    fn given_missing_webdav_section_when_select_then_config_error() {
+        let mut storage = webdav_storage();
+        storage.webdav = None;
+
+        let Err(err) = select_storage(&storage) else {
+            panic!("缺少 webdav 段应报错");
+        };
+
+        assert!(matches!(err, StartupError::Config(_)), "实际错误：{err}");
+        assert!(err.to_string().contains("storage.webdav"), "实际错误：{err}");
+    }
+
+    /// 手工构造缺少 bdpan 段的配置时选择 helper 返回配置错误而非 panic。
+    #[test]
+    fn given_missing_bdpan_section_when_select_then_config_error() {
+        let mut storage = bdpan_storage();
+        storage.bdpan = None;
+
+        let Err(err) = select_storage(&storage) else {
+            panic!("缺少 bdpan 段应报错");
+        };
+
+        assert!(matches!(err, StartupError::Config(_)), "实际错误：{err}");
+        assert!(err.to_string().contains("storage.bdpan"), "实际错误：{err}");
+    }
+
+    /// 选择 helper 把非法 WebDAV URL 作为 Webdav 启动错误上抛；配置层也会提前拒绝。
+    #[test]
+    fn given_invalid_webdav_url_when_select_then_webdav_error() {
+        let mut storage = webdav_storage();
+        storage.webdav.as_mut().expect("测试配置应有 webdav 段").url =
+            "ftp://127.0.0.1:5244/dav".to_owned();
+
+        let Err(err) = select_storage(&storage) else {
+            panic!("非法 URL 应报错");
+        };
+
+        assert!(matches!(err, StartupError::Webdav(_)), "实际错误：{err}");
+    }
+
+    /// 选择 helper 把 0 分片阈值作为分片配置错误上抛。
+    #[test]
+    fn given_zero_chunk_size_when_select_then_chunk_size_error() {
+        let mut storage = webdav_storage();
+        storage.chunk_size_bytes = 0;
+
+        let Err(err) = select_storage(&storage) else {
+            panic!("0 分片阈值应报错");
+        };
+
+        assert!(matches!(err, StartupError::ChunkSize(_)), "实际错误：{err}");
     }
 
     #[test]

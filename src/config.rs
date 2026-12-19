@@ -9,9 +9,9 @@ mod error;
 mod load;
 mod model;
 
-pub use env::{EnvSource, NETDISK_LFS_CONFIG};
+pub use env::{EnvSource, NETDISK_LFS_CONFIG, NETDISK_LFS_WEBDAV_PASSWORD};
 pub use error::ConfigError;
 pub use model::{
-    AccountsConfig, AuthConfig, CacheConfig, Config, RegistrationPolicy, Role, RuntimeEnv,
-    ServerConfig, StorageConfig, UserConfig,
+    AccountsConfig, AuthConfig, BdpanConfig, CacheConfig, Config, RegistrationPolicy, Role,
+    RuntimeEnv, ServerConfig, StorageBackend, StorageConfig, UserConfig, WebdavConfig,
 };

@@ -10,6 +10,7 @@ mod accounts_store;
 mod bdpan_store;
 mod cache_behavior;
 mod cas_contract;
+mod config;
 mod config_example;
 mod fake_blob;
 mod fake_webdav;
