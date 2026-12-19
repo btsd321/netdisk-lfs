@@ -24,8 +24,9 @@
 
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::LazyLock;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use axum::Json;
 use axum::extract::State;
@@ -57,6 +58,14 @@ pub const PROBE_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// 进程内 WebDAV 探活序号，与进程号拼成每次探测的唯一文件名。
 static WEBDAV_PROBE_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// 本次进程首次生成探活路径时的 Unix 纳秒时间戳。
+///
+/// 只靠 `pid + 序号` 在容器重启且 PID 复用时可能生成与上一进程相同的路径，从而命中
+/// OpenList 的 30 分钟目录缓存；启动时刻分量让重启后的探测路径与旧进程不同。
+static WEBDAV_PROBE_START_NANOS: LazyLock<u128> = LazyLock::new(|| {
+    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |elapsed| elapsed.as_nanos())
+});
 
 /// 存储后端种类，用于 `/healthz` 的 `backend_kind`。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -133,10 +142,12 @@ struct CachedProbe {
 }
 
 impl CachedProbe {
+    /// 创建空缓存；`ttl` 是结论复用时长，首次 `check` 必定触发真实探活。
     fn new(ttl: Duration) -> Self {
         Self { ttl, cached: Mutex::new(None) }
     }
 
+    /// 结论复用时长。
     fn ttl(&self) -> Duration {
         self.ttl
     }
@@ -200,6 +211,8 @@ impl BdpanProbe {
         self.cache.check(|| self.whoami_state()).await
     }
 
+    /// 真实执行一次 `bdpan whoami` 并归类成 [`BackendState`]；失败只记 warn，
+    /// 不向上抛错。
     async fn whoami_state(&self) -> BackendState {
         match self.client.whoami().await {
             Ok(()) => BackendState::Ok,
@@ -239,8 +252,8 @@ impl StorageProbe for BdpanProbe {
 /// WebDAV 探活器：对配置的 objects root 下唯一不存在的路径发 `HEAD`，带 TTL 缓存。
 ///
 /// 用独立的 [`WebdavClient`]（独立并发限流、短超时、不重试），不与业务上传/下载抢
-/// 并发许可。每次真实探测都使用带进程号与序号的唯一文件名，避开 OpenList 的 30 分钟
-/// 目录缓存，避免把缓存命中当成健康；只发 `HEAD`，不创建、不写入对象或目录。
+/// 并发许可。每次真实探测都使用带进程号、启动时刻与序号的唯一文件名，避开 OpenList
+/// 的 30 分钟目录缓存，避免把缓存命中当成健康；只发 `HEAD`，不创建、不写入对象或目录。
 ///
 /// 结论判定：200 与 404（唯一路径正常不存在）都说明存储查询成功 → `ok`；401/403 →
 /// `auth_failed`；超时、网络错误、5xx 与其余非预期响应 → `unavailable`。
@@ -254,10 +267,10 @@ pub struct WebdavProbe {
 impl WebdavProbe {
     /// 用探活专用客户端、对象根与 TTL 构造。
     ///
-    /// `objects_root` 与 `[storage.webdav] objects_root` 一致（账号根内路径，如 `/` 或
-    /// `/bdpan/lfs`），探活路径固定落在其 `objects/` 子目录内。`client` 必须是探活
-    /// 专用实例（独立并发、短超时、不重试）；集成分支可用 [`Self::from_client_config`]
-    /// 从业务客户端配置派生。
+    /// `objects_root` 是账号根内的对象根路径（如 `/` 或 `/bdpan/lfs`；当前配置尚未
+    /// 拆分，由调用方传入 `StorageConfig::objects_root`），探活路径固定落在其 `objects/`
+    /// 子目录内。`client` 必须是探活专用实例（独立并发、短超时、不重试）；也可直接用
+    /// [`Self::from_client_config`] 从客户端配置派生。
     pub fn new(client: WebdavClient, objects_root: &str, ttl: Duration) -> Self {
         Self { client, probe_dir: objects_probe_dir(objects_root), cache: CachedProbe::new(ttl) }
     }
@@ -266,6 +279,11 @@ impl WebdavProbe {
     /// 单并发独立信号量，并使用默认 [`PROBE_TTL`]。
     ///
     /// 配置里的 URL/用户名/口令沿用业务配置；业务重试与并发上限不会被探活继承。
+    ///
+    /// # Errors
+    ///
+    /// `WebdavClient::new` 校验配置失败时返回 [`WebdavError::Config`]，例如基础 URL
+    /// 不是 http/https、缺少主机名、内嵌凭据或无法解析。
     pub fn from_client_config(
         config: &WebdavClientConfig,
         objects_root: &str,
@@ -293,6 +311,8 @@ impl WebdavProbe {
         self.cache.check(|| self.head_state()).await
     }
 
+    /// 对一个新的唯一路径发一次 `HEAD` 并归类成 [`BackendState`]；失败只记分类 warn，
+    /// 不向上抛错，也不写入任何对象或目录。
     async fn head_state(&self) -> BackendState {
         let path = self.next_probe_path();
         match self.client.head(&path).await {
@@ -320,7 +340,8 @@ impl WebdavProbe {
     /// 生成下一次探测的唯一路径；只用于 `HEAD`，不写入任何内容。
     fn next_probe_path(&self) -> String {
         let seq = WEBDAV_PROBE_SEQ.fetch_add(1, Ordering::Relaxed);
-        format!("{}healthz-probe-{}-{seq}", self.probe_dir, std::process::id())
+        let name = probe_file_name(std::process::id(), *WEBDAV_PROBE_START_NANOS, seq);
+        format!("{}{name}", self.probe_dir)
     }
 }
 
@@ -347,6 +368,13 @@ fn objects_probe_dir(objects_root: &str) -> String {
     dir.push_str(OBJECTS_DIR);
     dir.push('/');
     dir
+}
+
+/// 拼出一次 WebDAV 探活的唯一文件名：`pid + 启动时刻 + 序号`。
+///
+/// 单独拆成纯函数，便于在单测里验证「同一 PID/序号但不同启动时刻也必须得到不同路径」。
+fn probe_file_name(pid: u32, startup_nanos: u128, seq: u64) -> String {
+    format!("healthz-probe-{pid}-{startup_nanos}-{seq}")
 }
 
 /// WebDAV 探活失败日志描述：只保留分类与状态码，不带路径、凭据或原始响应。
@@ -438,13 +466,54 @@ pub(crate) async fn healthz(State(state): State<AppState>) -> Response {
 
 #[cfg(test)]
 mod tests {
+    use std::io;
+    use std::path::PathBuf;
     use std::time::Duration;
 
     use super::{
-        BackendKind, BackendState, WebdavProbe, describe, describe_webdav_error, objects_probe_dir,
+        BackendKind, BackendState, WEBDAV_PROBE_START_NANOS, WebdavProbe, describe,
+        describe_webdav_error, objects_probe_dir, probe_file_name,
     };
     use crate::bdpan::BdpanError;
     use crate::webdav::{WebdavClient, WebdavClientConfig, WebdavError};
+
+    /// 通过本机回环制造一个真实的 reqwest 网络错误；不访问外网。
+    async fn reqwest_network_error() -> reqwest::Error {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("绑定回环端口");
+        let addr = listener.local_addr().expect("读取回环地址");
+        // 释放端口后立即连接，连接被拒绝即可得到网络错误。
+        drop(listener);
+        let client = reqwest::Client::builder().build().expect("构造 reqwest 客户端");
+        client
+            .get(format!("http://{addr}/SECRET-PROBE-PATH"))
+            .send()
+            .await
+            .expect_err("连接已关闭的端口应返回网络错误")
+    }
+
+    /// 通过本机回环制造一个真实的 reqwest 超时错误；不访问外网。
+    async fn reqwest_timeout_error() -> reqwest::Error {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("绑定回环端口");
+        let addr = listener.local_addr().expect("读取回环地址");
+        let hold = tokio::spawn(async move {
+            if let Ok((stream, _)) = listener.accept().await {
+                tokio::time::sleep(Duration::from_secs(5)).await;
+                drop(stream);
+            }
+        });
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_millis(100))
+            .build()
+            .expect("构造 reqwest 客户端");
+        let error = client
+            .get(format!("http://{addr}/SECRET-PROBE-PATH"))
+            .send()
+            .await
+            .expect_err("服务端不响应时请求应超时");
+        hold.abort();
+        assert!(error.is_timeout(), "测试夹具应生成超时错误：{error}");
+        error
+    }
 
     #[test]
     fn given_message_bearing_errors_when_describe_then_credentials_stripped() {
@@ -469,22 +538,54 @@ mod tests {
         }
     }
 
-    #[test]
-    fn given_webdav_error_when_described_then_path_omitted() {
-        let secret_path = "/secret-probe-path";
+    #[tokio::test]
+    async fn given_all_webdav_error_variants_when_described_then_paths_and_sources_omitted() {
+        // 与 bdpan 的 describe 测试一致：所有带 path/source/detail 的变体都不得回显原文。
+        let secret = "SECRET-PROBE-VALUE";
+        let secret_path = format!("/{secret}");
+        let network_error = reqwest_network_error().await;
+        let timeout_error = reqwest_timeout_error().await;
         let errors = [
-            WebdavError::Auth { operation: "HEAD", path: secret_path.to_owned(), status: 401 },
-            WebdavError::HttpStatus {
+            WebdavError::Auth { operation: "HEAD", path: secret_path.clone(), status: 401 },
+            WebdavError::NotFound { operation: "HEAD", path: secret_path.clone() },
+            WebdavError::PreconditionFailed {
                 operation: "HEAD",
-                path: secret_path.to_owned(),
-                status: 500,
+                path: secret_path.clone(),
+                status: 412,
             },
+            WebdavError::RetryableStatus {
+                operation: "HEAD",
+                path: secret_path.clone(),
+                status: 503,
+            },
+            WebdavError::HttpStatus { operation: "HEAD", path: secret_path.clone(), status: 418 },
+            WebdavError::Config { detail: format!("配置错误：{secret}") },
+            WebdavError::InvalidPath {
+                path: secret_path.clone(),
+                detail: format!("路径错误：{secret}"),
+            },
+            WebdavError::Unexpected {
+                operation: "HEAD",
+                path: secret_path.clone(),
+                detail: format!("响应错误：{secret}"),
+            },
+            WebdavError::LocalIo {
+                path: PathBuf::from(&secret_path),
+                action: "读取",
+                source: io::Error::other(format!("IO 错误：{secret}")),
+            },
+            WebdavError::Network {
+                operation: "HEAD",
+                path: secret_path.clone(),
+                source: network_error,
+            },
+            WebdavError::Timeout { operation: "HEAD", path: secret_path, source: timeout_error },
         ];
 
-        for error in errors {
-            let text = describe_webdav_error(&error);
-            assert!(!text.contains("secret-probe-path"), "日志描述不得回显路径：{text}");
-            assert!(text.starts_with("HEAD "), "描述应含方法与分类：{text}");
+        for error in &errors {
+            let text = describe_webdav_error(error);
+            assert!(!text.contains(secret), "日志描述不得回显路径、详情或来源：{text}");
+            assert!(!text.is_empty(), "日志描述不得为空");
         }
     }
 
@@ -522,8 +623,21 @@ mod tests {
         assert_ne!(first, second, "每次探测必须使用唯一路径");
         assert!(!first.contains("//"), "路径拼接不得出现双斜杠：{first}");
         assert!(
+            first.contains(&format!("-{}-", *WEBDAV_PROBE_START_NANOS)),
+            "路径应含进程启动时刻分量：{first}"
+        );
+        assert!(
             first.split('/').all(|segment| segment != "." && segment != ".."),
             "路径不得包含 . 或 .. 段：{first}"
         );
+    }
+
+    #[test]
+    fn given_same_pid_and_seq_when_restarted_then_probe_file_name_changes_with_startup_time() {
+        let before_restart = probe_file_name(42, 1_000, 7);
+        let after_restart = probe_file_name(42, 2_000, 7);
+
+        assert_eq!(before_restart, "healthz-probe-42-1000-7");
+        assert_ne!(after_restart, before_restart, "PID 复用/重启后必须因启动时刻不同而换路径");
     }
 }

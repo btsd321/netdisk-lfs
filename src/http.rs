@@ -130,7 +130,7 @@ pub struct AppState {
     /// `/healthz` 按不可用报降级，不谎报健康。
     probe: Option<Arc<dyn StorageProbe>>,
     /// 当前存储后端种类，用于 `/healthz` 的 `backend_kind`。注入探活器时由
-    /// [`StorageProbe::backend_kind`] 同步；未注入时保持当前分支的默认后端。
+    /// [`StorageProbe::backend_kind`] 同步；未注入时为 [`BackendKind::Bdpan`]。
     backend_kind: BackendKind,
     /// SQLite 账户库；`None` 表示未接入（嵌入用法/既有测试），此时认证只查
     /// `[auth.users]`，`/account/*` 一律 503。

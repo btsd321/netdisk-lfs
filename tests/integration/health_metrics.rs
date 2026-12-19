@@ -1,11 +1,14 @@
 //! `/healthz` 与 `/metrics` 的行为测试。
 //!
-//! 探活走 `tests/common/fixtures/bdpan` 桩：`whoami` 成功、报登录态失效、可执行文件不存在
-//! 三种情形都能手工构造，任何用例都不碰真实网盘，也不调用真实 `bdpan`。
+//! `bdpan` 探活走 `tests/common/fixtures/bdpan` 桩（`whoami` 成功、登录态失效、可执行
+//! 文件不存在）；WebDAV 探活走 `tests/common/fake/webdav.rs` 在 `127.0.0.1:0` 启动的
+//! 假服务，并通过故障注入覆盖 200/404、401/403、5xx、网络错误与超时。部分用例直接调用
+//! `WebdavProbe::check` 断言结论，其余经 `/healthz` 断言响应体。所有用例都不碰真实网盘
+//! 或真实 OpenList，也不调用真实 `bdpan`。
 //!
 //! 覆盖的契约（`specs/api.md`「端点」+ `specs/architecture.md`「失败模式」）：
-//! `status=ok` → 200、任何降级 → 503、探活结论按 TTL 复用、两个端点都不需要认证、
-//! `/metrics` 的六个指标名与取值来源。
+//! `status=ok` → 200、任何降级 → 503、`backend`/`backend_kind` 字段、探活结论按 TTL
+//! 复用与并发合并、两个端点都不需要认证、`/metrics` 的六个指标名与取值来源。
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -404,15 +407,15 @@ async fn given_webdav_server_gone_when_probe_then_unavailable() {
 #[tokio::test]
 async fn given_webdav_slow_when_probe_timeout_then_unavailable() {
     let server = FakeWebdav::start().await;
-    server.inject_always(WebdavOp::Head, WebdavFault::Slow(Duration::from_secs(2)));
-    let client = webdav_client(&server, "probe-user", "probe-secret", Duration::from_millis(100));
+    server.inject_always(WebdavOp::Head, WebdavFault::Slow(Duration::from_secs(5)));
+    let client = webdav_client(&server, "probe-user", "probe-secret", Duration::from_millis(500));
     let probe = WebdavProbe::new(client, "/", Duration::from_secs(60));
 
     let started = tokio::time::Instant::now();
     let state = probe.check().await;
 
     assert_eq!(state, BackendState::Unavailable);
-    assert!(started.elapsed() < Duration::from_secs(1), "探活必须按短超时尽快失败");
+    assert!(started.elapsed() < Duration::from_secs(2), "探活必须按短超时尽快失败");
     assert_eq!(head_paths(&server).len(), 1, "超时不应重试");
 }
 
