@@ -164,7 +164,10 @@ mod tests {
 
         let err = EnvSource::load(&path).expect_err("非法行应报错");
 
-        assert!(matches!(err, ConfigError::Dotenv { .. }), "实际错误：{err}");
+        assert!(
+            matches!(&err, ConfigError::Dotenv { path: error_path, .. } if error_path == &path),
+            "实际错误：{err}"
+        );
     }
 
     /// 只存在于父目录的 `.env` 不应被子路径加载继承。
