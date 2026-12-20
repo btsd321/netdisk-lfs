@@ -24,11 +24,12 @@ use http_body_util::BodyExt;
 use netdisk_lfs::store::StoreFuture;
 use netdisk_lfs::{
     AccountsConfig, AppState, AuthConfig, BdpanConfig, Cache, CacheConfig, Config,
-    DEFAULT_CHUNK_SIZE_BYTES, FakeStore, ObjectMeta, ObjectStore, Oid, Quota, Role, RuntimeEnv,
-    ServerConfig, StorageBackend, StorageConfig, StoreError, UserConfig, router, transient_dir,
+    DEFAULT_CHUNK_SIZE_BYTES, ObjectMeta, ObjectStore, Oid, Quota, Role, RuntimeEnv, ServerConfig,
+    StorageBackend, StorageConfig, StoreError, UserConfig, router, transient_dir,
 };
 use tower::ServiceExt;
 
+use crate::common::fake::store::FakeStore;
 use crate::common::{basic_header, header_str, sha256_hex};
 
 const LFS_MEDIA_TYPE: &str = "application/vnd.git-lfs+json";

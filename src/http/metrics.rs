@@ -94,11 +94,12 @@ mod tests {
     use super::{CONTENT_TYPE, render};
     use crate::cache::Cache;
     use crate::config::CacheConfig;
-    use crate::test_support::TempDir;
 
+    /// 空缓存的对象数与计数器应为零，预算与总容量取自配置。
     #[tokio::test]
-    async fn given_empty_cache_when_render_then_all_six_metrics_with_zero_values() {
-        let workspace = TempDir::new("netdisk-lfs-metrics");
+    async fn given_empty_cache_when_render_then_objects_and_counters_zero_and_budget_from_config() {
+        let workspace =
+            tempfile::Builder::new().prefix("netdisk-lfs-metrics").tempdir().expect("创建临时目录");
         let config = CacheConfig { dir: workspace.path().join("cache"), max_bytes: 4096 };
         let cache = Cache::open(&config).await;
 
@@ -118,8 +119,16 @@ mod tests {
             assert!(text.contains(&format!("# TYPE {name} ")), "缺少 TYPE 行：{name}");
             assert!(text.contains(&format!("\n{name} ")), "缺少样本行：{name}");
         }
-        assert!(text.contains("netdisk_lfs_cache_max_bytes 4096"), "预算取自配置：{text}");
-        assert!(text.contains("netdisk_lfs_cache_objects 0"));
+        for name in [
+            "netdisk_lfs_cache_objects",
+            "netdisk_lfs_cache_used_bytes",
+            "netdisk_lfs_cache_hits_total",
+            "netdisk_lfs_cache_misses_total",
+            "netdisk_lfs_cache_evictions_total",
+        ] {
+            assert!(text.contains(&format!("\n{name} 0\n")), "空缓存下 {name} 应为 0：{text}");
+        }
+        assert!(text.contains("\nnetdisk_lfs_cache_max_bytes 4096\n"), "预算取自配置：{text}");
         assert!(text.ends_with('\n'), "Prometheus 文本以换行结束");
     }
 }

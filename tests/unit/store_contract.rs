@@ -6,8 +6,9 @@
 
 use std::sync::Arc;
 
-use netdisk_lfs::{FakeStore, ObjectStore, Oid, Sha256Writer, hash_file, object_path};
+use netdisk_lfs::{ObjectStore, Oid, Sha256Writer, hash_file, object_path};
 
+use crate::common::fake::store::FakeStore;
 use crate::common::{TempDir, contract, fixture};
 
 #[tokio::test]

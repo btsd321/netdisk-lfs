@@ -20,15 +20,16 @@ use axum::http::{Method, StatusCode};
 use http_body_util::BodyExt;
 use netdisk_lfs::{
     AccountsConfig, AppState, AuthConfig, BackendKind, BackendState, BdpanClient, BdpanConfig,
-    BdpanProbe, BlobFuture, Cache, CacheConfig, Config, DEFAULT_CHUNK_SIZE_BYTES, FakeStore,
-    GetOutcome, ObjectStore, Oid, PROBE_TTL, RetryPolicy, Role, RuntimeEnv, ServerConfig,
-    StorageBackend, StorageConfig, StorageProbe, UserConfig, WebdavBlobStore, WebdavClient,
-    WebdavClientConfig, WebdavError, WebdavOverwrite, WebdavProbe, WebdavRetryPolicy, router,
+    BdpanProbe, BlobFuture, Cache, CacheConfig, Config, DEFAULT_CHUNK_SIZE_BYTES, GetOutcome,
+    ObjectStore, Oid, PROBE_TTL, RetryPolicy, Role, RuntimeEnv, ServerConfig, StorageBackend,
+    StorageConfig, StorageProbe, UserConfig, WebdavBlobStore, WebdavClient, WebdavClientConfig,
+    WebdavError, WebdavOverwrite, WebdavProbe, WebdavRetryPolicy, router,
 };
 use serde_json::{Value, json};
 use tower::ServiceExt;
 
 use crate::common::fake::bdpan::{FakeBdpan, REMOTE_OBJECTS_ROOT, REMOTE_TMP_ROOT, fixture_bin};
+use crate::common::fake::store::FakeStore;
 use crate::common::fake::webdav::{FakeWebdav, WebdavFault, WebdavOp};
 use crate::common::{basic_header, header_str, request, sha256_hex};
 

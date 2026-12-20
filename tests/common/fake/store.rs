@@ -1,6 +1,6 @@
-//! `FakeStore`：用本地真实文件模拟内容寻址的对象存储，供集成测试使用。
+//! `FakeStore`：用本地真实文件模拟内容寻址的对象存储，供测试使用。
 //!
-//! 契约与真实后端一致（[`super::object_path`] 是唯一布局实现，put 先校验哈希、
+//! 契约与真实后端一致（[`object_path`] 是唯一布局实现，put 先校验哈希、
 //! fetch 后再校验），所以「上传 → 存在性 → 下载 → 删除」的完整回路可以在这里跑，
 //! 而不必碰网盘。它是测试替身，允许走捷径：不限流、不重试、不做并发单飞。
 
@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use tokio::fs;
 use tokio::io::AsyncWriteExt;
 
-use crate::store::{
+use netdisk_lfs::store::{
     OBJECTS_DIR, ObjectMeta, ObjectStore, Oid, Quota, StoreError, StoreFuture, hash_file,
     object_path,
 };
@@ -106,6 +106,7 @@ impl FakeStore {
 }
 
 impl Default for FakeStore {
+    /// 等价于 [`FakeStore::new`]。
     fn default() -> Self {
         Self::new()
     }
@@ -124,6 +125,7 @@ impl Drop for FakeStore {
 }
 
 impl ObjectStore for FakeStore {
+    /// 探测本地对象文件是否存在；同名目录按不存在处理。
     fn exists<'a>(&'a self, oid: &'a Oid) -> StoreFuture<'a, Option<ObjectMeta>> {
         Box::pin(async move {
             let target = self.object_abs_path(oid);
@@ -138,6 +140,7 @@ impl ObjectStore for FakeStore {
         })
     }
 
+    /// 先校验来源哈希再复制到对象路径；同一 oid 已存在时幂等成功。
     fn put<'a>(&'a self, oid: &'a Oid, local_source: &'a Path) -> StoreFuture<'a, ()> {
         Box::pin(async move {
             // 契约第一条：先校验来源文件的哈希，再谈落盘位置。
@@ -175,6 +178,7 @@ impl ObjectStore for FakeStore {
         })
     }
 
+    /// 复制对象到目标路径并校验哈希；失败时删除已写入的目标文件。
     fn fetch<'a>(&'a self, oid: &'a Oid, dest: &'a Path) -> StoreFuture<'a, ()> {
         Box::pin(async move {
             let source = self.object_abs_path(oid);
@@ -214,6 +218,7 @@ impl ObjectStore for FakeStore {
         })
     }
 
+    /// 删除对象文件；对象不存在时幂等成功。
     fn delete<'a>(&'a self, oid: &'a Oid) -> StoreFuture<'a, ()> {
         Box::pin(async move {
             let target = self.object_abs_path(oid);
@@ -226,6 +231,7 @@ impl ObjectStore for FakeStore {
         })
     }
 
+    /// 统计 `objects/` 下已提交对象的字节数，并返回配置的配额总量。
     fn quota(&self) -> StoreFuture<'_, Quota> {
         Box::pin(async move {
             let objects_root = self.root.join(OBJECTS_DIR);
@@ -255,6 +261,7 @@ impl StagingGuard {
 }
 
 impl Drop for StagingGuard {
+    /// 删除尚未 rename 走的中转文件；文件已不存在时静默忽略。
     fn drop(&mut self) {
         // rename 成功后 staging 已不存在，remove 报 NotFound 属预期，静默即可。
         if let Err(err) = std::fs::remove_file(&self.0)
@@ -299,165 +306,4 @@ async fn dir_size(dir: &Path) -> std::io::Result<u64> {
         }
     }
     Ok(total)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::FakeStore;
-    use crate::store::{ObjectStore, Oid, StoreError, hash_file};
-
-    use std::path::{Path, PathBuf};
-
-    /// 写一个夹具文件并返回其 oid（哈希即 oid，符合内容寻址）。
-    async fn fixture(store: &FakeStore, name: &str, contents: &[u8]) -> (Oid, PathBuf) {
-        let path = store.root().join(name);
-        if let Some(parent) = path.parent() {
-            tokio::fs::create_dir_all(parent).await.expect("创建夹具目录");
-        }
-        tokio::fs::write(&path, contents).await.expect("写入夹具");
-        let digest = hash_file(&path).await.expect("计算夹具哈希");
-        (Oid::parse(&digest).expect("合法 oid"), path)
-    }
-
-    #[tokio::test]
-    async fn given_put_when_exists_then_reports_size() {
-        let store = FakeStore::new();
-        let (oid, source) = fixture(&store, "a.bin", b"hello lfs").await;
-
-        store.put(&oid, &source).await.expect("写入对象");
-
-        let meta = store.exists(&oid).await.expect("探测").expect("对象应存在");
-        assert_eq!(meta.size, 9);
-    }
-
-    #[tokio::test]
-    async fn given_put_when_fetch_then_content_roundtrips() {
-        let store = FakeStore::new();
-        let contents = b"roundtrip payload".to_vec();
-        let (oid, source) = fixture(&store, "b.bin", &contents).await;
-        let dest = store.root().join("out").join("b.bin");
-
-        store.put(&oid, &source).await.expect("写入对象");
-        store.fetch(&oid, &dest).await.expect("下载对象");
-
-        assert_eq!(tokio::fs::read(&dest).await.expect("读回"), contents);
-    }
-
-    #[tokio::test]
-    async fn given_existing_oid_when_put_again_then_idempotent() {
-        let store = FakeStore::new();
-        let (oid, source) = fixture(&store, "c.bin", b"same bytes").await;
-
-        store.put(&oid, &source).await.expect("首次写入");
-        store.put(&oid, &source).await.expect("重复写入应幂等");
-
-        let meta = store.exists(&oid).await.expect("探测").expect("对象应存在");
-        assert_eq!(meta.size, 10);
-    }
-
-    #[tokio::test]
-    async fn given_object_when_delete_then_exists_none() {
-        let store = FakeStore::new();
-        let (oid, source) = fixture(&store, "d.bin", b"to delete").await;
-        store.put(&oid, &source).await.expect("写入对象");
-
-        store.delete(&oid).await.expect("删除对象");
-
-        assert!(store.exists(&oid).await.expect("探测").is_none());
-    }
-
-    #[tokio::test]
-    async fn given_missing_oid_when_fetch_then_not_found() {
-        let store = FakeStore::new();
-        let oid = Oid::parse(&"0".repeat(64)).expect("合法 oid");
-
-        let err =
-            store.fetch(&oid, &store.root().join("never.bin")).await.expect_err("缺失对象应报错");
-
-        assert!(matches!(err, StoreError::NotFound { .. }), "实际错误：{err}");
-    }
-
-    #[tokio::test]
-    async fn given_missing_oid_when_delete_then_idempotent() {
-        let store = FakeStore::new();
-        let oid = Oid::parse(&"1".repeat(64)).expect("合法 oid");
-
-        store.delete(&oid).await.expect("删除不存在的对象应幂等");
-    }
-
-    #[tokio::test]
-    async fn given_dirty_source_when_put_then_hash_mismatch() {
-        let store = FakeStore::new();
-        let (oid, source) = fixture(&store, "e.bin", b"original").await;
-        let dirty = store.root().join("e-dirty.bin");
-        tokio::fs::write(&dirty, b"tampered").await.expect("写入脏文件");
-
-        let err = store.put(&oid, &dirty).await.expect_err("哈希不符应拒绝");
-
-        assert!(matches!(err, StoreError::HashMismatch { .. }), "实际错误：{err}");
-        assert!(store.exists(&oid).await.expect("探测").is_none(), "脏内容不得落最终路径");
-        assert_eq!(tokio::fs::read(&source).await.expect("读回夹具"), b"original");
-    }
-
-    #[tokio::test]
-    async fn given_injected_corruption_when_fetch_then_hash_mismatch_and_no_bad_file() {
-        let store = FakeStore::new();
-        let (oid, source) = fixture(&store, "f.bin", b"verify me").await;
-        store.put(&oid, &source).await.expect("写入对象");
-        let dest = store.root().join("corrupt.bin");
-
-        store.inject_next_fetch_corruption();
-        let err = store.fetch(&oid, &dest).await.expect_err("坏内容应被哈希校验抓住");
-
-        assert!(matches!(err, StoreError::HashMismatch { .. }), "实际错误：{err}");
-        assert!(!dest.exists(), "校验失败不得把坏文件留在 dest");
-    }
-
-    #[tokio::test]
-    async fn given_objects_when_quota_then_used_sums_object_bytes() {
-        let store = FakeStore::new().with_quota_total(1_000);
-        let (first, first_source) = fixture(&store, "g1.bin", b"12345").await;
-        let (second, second_source) = fixture(&store, "g2.bin", b"678").await;
-        store.put(&first, &first_source).await.expect("写入对象");
-        store.put(&second, &second_source).await.expect("写入对象");
-
-        let quota = store.quota().await.expect("查询配额");
-
-        assert_eq!(quota.total, 1_000);
-        assert_eq!(quota.used, 8);
-        assert_eq!(quota.free(), 992);
-    }
-
-    #[tokio::test]
-    async fn given_leaked_part_file_when_quota_then_not_counted() {
-        let store = FakeStore::new();
-        let (oid, source) = fixture(&store, "g3.bin", b"committed").await;
-        store.put(&oid, &source).await.expect("写入对象");
-
-        // 模拟取消泄漏：在 objects 树里塞一个 .part 中转文件。
-        let leaked = store.root().join("objects").join("leak.part");
-        if let Some(parent) = leaked.parent() {
-            tokio::fs::create_dir_all(parent).await.expect("建目录");
-        }
-        tokio::fs::write(&leaked, b"staging junk").await.expect("写中转文件");
-
-        let quota = store.quota().await.expect("查询配额");
-
-        assert_eq!(quota.used, 9, "只统计已提交对象，.part 不计入");
-    }
-
-    #[tokio::test]
-    async fn given_shared_root_when_two_stores_then_see_same_objects() {
-        let owner = FakeStore::new();
-        let shared = Path::new(owner.root());
-        let writer = FakeStore::with_root(shared);
-        let reader = FakeStore::with_root(shared);
-        let (oid, source) = fixture(&owner, "h.bin", b"shared").await;
-
-        writer.put(&oid, &source).await.expect("写入对象");
-        let dest = owner.root().join("h-out.bin");
-        reader.fetch(&oid, &dest).await.expect("另一个实例应读到同一对象");
-
-        assert_eq!(tokio::fs::read(&dest).await.expect("读回"), b"shared");
-    }
 }

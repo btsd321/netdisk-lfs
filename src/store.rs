@@ -1,7 +1,7 @@
-//! 存储层契约：oid、流式哈希、`ObjectStore`/`BlobStore` 抽象、内容寻址实现与测试用实现。
+//! 存储层契约：oid、流式哈希、`ObjectStore`/`BlobStore` 抽象与内容寻址实现。
 //!
 //! 协议层只依赖 [`ObjectStore`]，不关心对象落在哪个后端；[`BlobStore`] 是原始文件层，
-//! [`CasStore`] 在其上实现内容寻址状态机，[`FakeStore`] 是测试替身。
+//! [`CasStore`] 在其上实现内容寻址状态机。
 
 use std::future::Future;
 use std::path::Path;
@@ -10,7 +10,6 @@ use std::pin::Pin;
 mod blob;
 mod cas;
 mod error;
-mod fake;
 mod hash;
 mod manifest;
 mod oid;
@@ -19,7 +18,6 @@ mod timer;
 pub use blob::{BlobError, BlobFuture, BlobStore, Overwrite};
 pub use cas::{CasStore, ChunkSizeError};
 pub use error::StoreError;
-pub use fake::FakeStore;
 pub use hash::{HASH_BUFFER_BYTES, Sha256Writer, hash_file};
 pub use oid::{Oid, OidError};
 pub(crate) use timer::DurationTimer;
@@ -41,9 +39,9 @@ pub const DEFAULT_CHUNK_SIZE_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 
 /// 由 oid 推导对象相对路径：`objects/<aa>/<bb>/<oid>`。
 ///
-/// 这是本仓库唯一的分片路径实现——[`CasStore`]（远端）与 [`FakeStore`]（本地目录）
-/// 都必须调用它，避免两处各写一份后布局漂移。返回值一律用 `/` 分隔，可以直接拼在
-/// 后端的对象根（如 `/apps/bdpan/lfs`）后面。
+/// 这是本仓库唯一的对象布局实现——[`CasStore`]（远端）与本地测试替身都必须调用它，
+/// 避免两处各写一份后布局漂移。返回值一律用 `/` 分隔，可以直接拼在后端的对象根
+/// （如 `/apps/bdpan/lfs`）后面。
 pub fn object_path(oid: &Oid) -> String {
     fanout_path(OBJECTS_DIR, oid)
 }
@@ -67,9 +65,8 @@ fn fanout_path(dir: &str, oid: &Oid) -> String {
 /// 存储操作返回的 future。
 ///
 /// 这里用装箱 future 而非原生 `async fn in trait`：后者让 trait 失去 dyn 兼容性，
-/// 协议层就无法把具体后端放进 `Arc<dyn ObjectStore>`——按配置选后端、集成测试换
-/// [`FakeStore`] 都依赖这一点。代价是每次调用一次堆分配，相对网盘子进程与网络 IO
-/// 可以忽略。
+/// 协议层就无法把具体后端放进 `Arc<dyn ObjectStore>`——按配置选后端与测试替换实现
+/// 都依赖这一点。代价是每次调用一次堆分配，相对网盘子进程与网络 IO 可以忽略。
 ///
 /// 生命周期统一写成 `'a`（`&'a self` 与参数同一生命周期），因为返回的 future 会借用
 /// 参数；若按省略规则只绑 `&self`，实现里的异步块就没法捕获 `oid`。
