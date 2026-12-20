@@ -17,7 +17,7 @@ tests/
     fixtures/
       bdpan                  bdpan CLI 的 shell 桩脚本（可执行）
   unit/
-    main.rs                  存储契约、CasStore、bdpan 桩、配置、账户库、fake 冒烟测试
+    main.rs                  存储契约、CasStore、bdpan 桩、配置、账户库、WebDAV 客户端、fake 冒烟测试
     store_contract.rs        FakeStore 的 ObjectStore 契约
     cas_contract.rs          CasStore<FakeBlobStore> 的同一套契约
     bdpan_store.rs           BdpanClient / BdpanStore / BdpanBlobStore + 桩脚本
@@ -28,6 +28,7 @@ tests/
     config.rs                WebdavConfig 到 WebdavClientConfig 的映射与 Debug 脱敏
     fake_blob.rs             FakeBlobStore 故障注入冒烟
     fake_webdav.rs           FakeWebdav 方法/Range/鉴权/故障冒烟
+    webdav_client.rs         WebDAV 客户端本地回环 HTTP 测试（22 个用例）
   integration/
     main.rs                  HTTP/LFS/账户/健康/UI 集成测试
     accounts_admin.rs、accounts_http.rs、health_metrics.rs、http_api.rs、
@@ -51,9 +52,8 @@ tests/
   可复用用例放在 `contract.rs`，由 `unit` 里的 `#[tokio::test]` 包装调用。
 - 不再新增顶层 `tests/*.rs` 集成测试（每个文件都会变成独立 test crate，重复编译且
   无法共享 helper）；优先放进 `unit/` 或 `integration/`。
-- **已知遗留**：`tests/webdav_client.rs` 仍在 `tests/` 根目录，是目录重构前的独立
-  test crate（22 个 WebDAV 客户端用例，自带 127.0.0.1 fake 服务）；尚未迁入 `unit/`
-  或 `common`，后续单独迁移。不要把它当作新测试的布局范例。
+- `tests/` 根目录不再有独立 `.rs` 测试文件：原 `tests/webdav_client.rs` 的 22 个 WebDAV
+  客户端用例已迁入 `tests/unit/webdav_client.rs`，随 `unit` target 运行。
 
 ## 共享 helper（`tests/common/mod.rs`）
 

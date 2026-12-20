@@ -1,4 +1,4 @@
-//! WebDAV 客户端的本地 HTTP 集成测试。
+//! WebDAV 客户端本地回环 HTTP 测试，位于 `tests/unit` 并随 `unit` target 运行。
 //!
 //! 所有服务端都是 127.0.0.1 上的 axum 假服务，默认测试不访问外网。覆盖：HEAD、PUT
 //! 流式上传与 `Content-Length`、GET 的 206 续传/200 回退/416、MOVE 的绝对
