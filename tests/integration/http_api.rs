@@ -10,15 +10,16 @@ use axum::Router;
 use axum::body::Body;
 use axum::http::header;
 use axum::http::{HeaderMap, Method, Request, StatusCode};
-use base64::Engine;
-use base64::engine::general_purpose::STANDARD as BASE64;
 use http_body_util::BodyExt;
 use netdisk_lfs::{
-    AccountsConfig, AppState, AuthConfig, CacheConfig, Config, FakeStore, ObjectStore, Oid, Role,
-    RuntimeEnv, ServerConfig, Sha256Writer, StorageConfig, UserConfig, router,
+    AccountsConfig, AppState, AuthConfig, BdpanConfig, CacheConfig, Config,
+    DEFAULT_CHUNK_SIZE_BYTES, FakeStore, ObjectStore, Oid, Role, RuntimeEnv, ServerConfig,
+    StorageBackend, StorageConfig, UserConfig, router,
 };
 use serde_json::{Value, json};
 use tower::ServiceExt;
+
+use crate::common::{basic_header, header_str, sha256_hex};
 
 const BATCH_PATH: &str = "/lfs/objects/batch";
 const LFS_MEDIA_TYPE: &str = "application/vnd.git-lfs+json";
@@ -78,12 +79,7 @@ impl TestApp {
     }
 }
 
-fn sha256_hex(input: &[u8]) -> String {
-    let mut writer = Sha256Writer::new();
-    writer.update(input);
-    writer.finish()
-}
-
+/// 构造测试用完整配置：存储段沿用 bdpan 占位配置，认证用户取给定角色表。
 fn config_with_users(users: &[(&str, Role)]) -> Config {
     let mut auth_users = BTreeMap::new();
     for (name, role) in users {
@@ -98,13 +94,18 @@ fn config_with_users(users: &[(&str, Role)]) -> Config {
             public_base: String::new(),
         },
         storage: StorageConfig {
-            objects_root: "/apps/bdpan/lfs".to_owned(),
-            tmp_root: "/apps/bdpan/lfs/tmp".to_owned(),
-            bdpan_bin: "/bin/true".into(),
+            backend: StorageBackend::Bdpan,
             max_object_bytes: MAX_OBJECT_BYTES,
-            max_bdpan_procs: 1,
-            bdpan_timeout_secs: 300,
-            bdpan_min_throughput_bytes_per_sec: 102_400,
+            chunk_size_bytes: DEFAULT_CHUNK_SIZE_BYTES,
+            bdpan: Some(BdpanConfig {
+                objects_root: "/apps/bdpan/lfs".to_owned(),
+                tmp_root: "/apps/bdpan/lfs/tmp".to_owned(),
+                bdpan_bin: "/bin/true".into(),
+                max_bdpan_procs: 1,
+                bdpan_timeout_secs: 300,
+                bdpan_min_throughput_bytes_per_sec: 102_400,
+            }),
+            webdav: None,
         },
         cache: CacheConfig { dir: std::env::temp_dir(), max_bytes: 0 },
         accounts: AccountsConfig {
@@ -115,10 +116,6 @@ fn config_with_users(users: &[(&str, Role)]) -> Config {
         runtime_env: RuntimeEnv::Dev,
         data_dir: None,
     }
-}
-
-fn basic_header(username: &str, password: &str) -> String {
-    format!("Basic {}", BASE64.encode(format!("{username}:{password}")))
 }
 
 fn request(
@@ -160,13 +157,6 @@ fn missing_oid(hex_char: char) -> Oid {
     Oid::parse(&hex_char.to_string().repeat(64)).expect("合法 oid")
 }
 
-fn header_str<'a>(headers: &'a HeaderMap, name: &str) -> &'a str {
-    headers
-        .get(name)
-        .and_then(|value| value.to_str().ok())
-        .unwrap_or_else(|| panic!("缺少响应头 {name}"))
-}
-
 /// 断言错误体符合 api.md：LFS 媒体类型、message 非空、request id 与响应头一致。
 fn assert_error_contract(headers: &HeaderMap, body: &Value) {
     assert_eq!(header_str(headers, "content-type"), LFS_MEDIA_TYPE);
@@ -183,9 +173,9 @@ fn assert_error_contract(headers: &HeaderMap, body: &Value) {
 }
 
 #[tokio::test]
-async fn given_no_bdpan_probe_when_healthz_then_degraded_503_with_request_id() {
-    // 测试应用没有注入 bdpan 探活器（`AppState::new` 不探测）：宁可报降级，也不谎报
-    // 健康。探活成功/失败的完整矩阵在 tests/health_metrics.rs。
+async fn given_no_storage_probe_when_healthz_then_degraded_503_with_request_id() {
+    // 测试应用没有注入存储后端探活器（`AppState::new` 不探测）：宁可报降级，也不谎报
+    // 健康。探活成功/失败的完整矩阵在 tests/integration/health_metrics.rs。
     let app = TestApp::new(USERS);
 
     let (status, headers, body) =
@@ -194,7 +184,12 @@ async fn given_no_bdpan_probe_when_healthz_then_degraded_503_with_request_id() {
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(
         body,
-        json!({ "status": "degraded", "bdpan": "unavailable", "cache_enabled": true })
+        json!({
+            "status": "degraded",
+            "backend": "unavailable",
+            "backend_kind": "bdpan",
+            "cache_enabled": true
+        })
     );
     assert!(!header_str(&headers, "x-request-id").is_empty());
 }

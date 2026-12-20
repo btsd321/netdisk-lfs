@@ -20,16 +20,16 @@ use axum::Router;
 use axum::body::Body;
 use axum::http::header;
 use axum::http::{HeaderMap, HeaderValue, Method, Request, StatusCode};
-use base64::Engine;
-use base64::engine::general_purpose::STANDARD as BASE64;
 use http_body_util::BodyExt;
 use netdisk_lfs::store::StoreFuture;
 use netdisk_lfs::{
-    AccountsConfig, AppState, AuthConfig, Cache, CacheConfig, Config, FakeStore, ObjectMeta,
-    ObjectStore, Oid, Quota, Role, RuntimeEnv, ServerConfig, Sha256Writer, StorageConfig,
-    StoreError, UserConfig, router, transient_dir,
+    AccountsConfig, AppState, AuthConfig, BdpanConfig, Cache, CacheConfig, Config,
+    DEFAULT_CHUNK_SIZE_BYTES, FakeStore, ObjectMeta, ObjectStore, Oid, Quota, Role, RuntimeEnv,
+    ServerConfig, StorageBackend, StorageConfig, StoreError, UserConfig, router, transient_dir,
 };
 use tower::ServiceExt;
+
+use crate::common::{basic_header, header_str, sha256_hex};
 
 const LFS_MEDIA_TYPE: &str = "application/vnd.git-lfs+json";
 const AUTH_CHALLENGE: &str = "Basic realm=\"netdisk-lfs\"";
@@ -169,16 +169,7 @@ impl TestApp {
     }
 }
 
-fn sha256_hex(input: &[u8]) -> String {
-    let mut writer = Sha256Writer::new();
-    writer.update(input);
-    writer.finish()
-}
-
-fn basic_header(username: &str, password: &str) -> String {
-    format!("Basic {}", BASE64.encode(format!("{username}:{password}")))
-}
-
+/// 构造缓存测试用配置：存储段沿用 bdpan 占位配置并指定缓存预算。
 fn test_config(data_dir: &Path, cache_max_bytes: u64) -> Config {
     let mut auth_users = BTreeMap::new();
     for (name, role) in USERS {
@@ -193,13 +184,18 @@ fn test_config(data_dir: &Path, cache_max_bytes: u64) -> Config {
             public_base: String::new(),
         },
         storage: StorageConfig {
-            objects_root: "/apps/bdpan/lfs".to_owned(),
-            tmp_root: "/apps/bdpan/lfs/tmp".to_owned(),
-            bdpan_bin: "/bin/true".into(),
+            backend: StorageBackend::Bdpan,
             max_object_bytes: MAX_OBJECT_BYTES,
-            max_bdpan_procs: 1,
-            bdpan_timeout_secs: 300,
-            bdpan_min_throughput_bytes_per_sec: 102_400,
+            chunk_size_bytes: DEFAULT_CHUNK_SIZE_BYTES,
+            bdpan: Some(BdpanConfig {
+                objects_root: "/apps/bdpan/lfs".to_owned(),
+                tmp_root: "/apps/bdpan/lfs/tmp".to_owned(),
+                bdpan_bin: "/bin/true".into(),
+                max_bdpan_procs: 1,
+                bdpan_timeout_secs: 300,
+                bdpan_min_throughput_bytes_per_sec: 102_400,
+            }),
+            webdav: None,
         },
         cache: CacheConfig { dir: data_dir.join("cache"), max_bytes: cache_max_bytes },
         accounts: AccountsConfig { db: data_dir.join("accounts.db"), ..AccountsConfig::default() },
@@ -207,14 +203,6 @@ fn test_config(data_dir: &Path, cache_max_bytes: u64) -> Config {
         runtime_env: RuntimeEnv::Dev,
         data_dir: Some(data_dir.to_path_buf()),
     }
-}
-
-/// 头值；缺失直接 panic，避免断言静默跳过。
-fn header_str<'a>(headers: &'a HeaderMap, name: &str) -> &'a str {
-    headers
-        .get(name)
-        .and_then(|value| value.to_str().ok())
-        .unwrap_or_else(|| panic!("缺少响应头 {name}"))
 }
 
 /// 递归收集目录下的 `.part` 文件：缓存对象不带该后缀。

@@ -2,7 +2,7 @@
 
 本文档是 `netdisk-lfs` 仓库的 Git 工作流约定。AI agent 与人类开发者在本仓库中创建分支、提交代码、合并变更时**必须**遵循本规范。
 
-> 技术栈：Rust（stable）+ axum + tokio，对象存储后端是服务器上的 `bdpan` CLI。
+> 技术栈：Rust（stable）+ axum + tokio，对象存储后端默认为 OpenList WebDAV，可切换 `bdpan` CLI。
 > 代码规范见 [rust-style.md](rust-style.md)，项目概览见 [README.md](../README.md)，agent 约定见 [AGENTS.md](../AGENTS.md)。本文只管分支、提交与发布。
 
 ---
@@ -186,11 +186,12 @@ develop (稳定) ──merge──→ main ──tag──→ v0.x.y
 | 范围 | 对应位置 |
 |------|---------|
 | `http` | src/http/（路由、batch/upload/download/verify、认证） |
-| `store` | src/store/（`ObjectStore` trait 与驱动实现） |
+| `store` | src/store/（`BlobStore`/`ObjectStore` trait、`CasStore` 内容寻址与分片状态机） |
 | `bdpan` | src/bdpan/（`bdpan` 子进程封装：超时、重试、并发限流） |
+| `webdav` | src/webdav/（最小 WebDAV HTTP 客户端与 `WebdavBlobStore` 适配） |
 | `cache` | src/cache/（本地磁盘 LRU、单飞、索引重建） |
 | `config` | src/config/（配置解析与启动期校验） |
-| `tests` | tests/（集成测试、fake bdpan、测试夹具） |
+| `tests` | tests/（`unit/`、`integration/`、`live/`、`common/` fake 与夹具） |
 | `build` | Cargo.toml、Cargo.lock、rust-toolchain.toml、rustfmt.toml、deny.toml、.cargo/ |
 | `ci` | .github/workflows/ |
 | `docs` | docs/ |
@@ -284,8 +285,8 @@ merge: develop → main — <本次合并的摘要>
 - [ ] `cargo clippy --all-targets --all-features -- -D warnings` 零告警
 - [ ] `cargo test` 全绿（CI 门禁含 nextest 与 `cargo deny check`，见 rust-style 第 2 节）
 - [ ] 新增依赖先在 `.agents/decisions/` 记一条理由，再改 `Cargo.toml`
-- [ ] 改动没有绕过 `bdpan` CLI，也没有破坏内容寻址（oid 决定路径、先校验哈希再落最终路径）
-- [ ] 测试不访问真实网盘：用 `FakeStore` 或 `tests/fixtures/bdpan` 桩
+- [ ] 改动没有绕过存储适配层（`bdpan` CLI 或 WebDAV），也没有破坏内容寻址（oid 决定路径、先校验哈希再落最终路径/清单）
+- [ ] 测试不访问真实网盘/OpenList：用 `tests/common/fake` 的 `FakeBlobStore`/`FakeWebdav`/`FakeBdpan` 或 `tests/common/fixtures/bdpan` 桩
 
 ### 完成后
 
@@ -324,7 +325,7 @@ merge: develop → main — <本次合并的摘要>
 | 提交 `config.toml`、`data/` | 含账号口令哈希与缓存/中转文件；只提交 `config.toml.example` |
 | 提交 `bdpan` 的 token、cookie 或 `whoami --json` 原始输出 | 授权凭据，不得入库 |
 | 提交签名证书、密钥、账号信息 | 安全 |
-| 提交 > 1 MiB 的测试夹具或真实对象数据 | 大对象由脚本生成，或用 `FakeStore` 替代 |
+| 提交 > 1 MiB 的测试夹具或真实对象数据 | 大对象由脚本生成，或用 `FakeStore`/`FakeBlobStore`/`FakeWebdav` 等测试替身替代 |
 | 提交信息用英文 | 本仓库一律中文 |
 | 提交带 AI 工具署名的 trailer | 只保留 `Signed-off-by` |
 

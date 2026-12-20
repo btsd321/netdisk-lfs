@@ -8,23 +8,23 @@
 //! 登录的用例共用同一条口令的哈希（[`shared_hash`]）。
 
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use axum::Router;
 use axum::body::Body;
 use axum::http::header::{self, COOKIE};
 use axum::http::{HeaderMap, Method, Request, StatusCode};
-use base64::Engine;
-use base64::engine::general_purpose::STANDARD as BASE64;
 use http_body_util::BodyExt;
 use netdisk_lfs::{
-    AccountsConfig, AppState, AuthConfig, CacheConfig, Config, FakeStore, ObjectStore, Role,
-    RuntimeEnv, SESSION_COOKIE_NAME, ServerConfig, SessionId, Sha256Writer, StorageConfig,
-    UserConfig, UserStatus, UserStore, hash_password, router,
+    AccountsConfig, AppState, AuthConfig, BdpanConfig, CacheConfig, Config,
+    DEFAULT_CHUNK_SIZE_BYTES, FakeStore, ObjectStore, Role, RuntimeEnv, SESSION_COOKIE_NAME,
+    ServerConfig, SessionId, StorageBackend, StorageConfig, UserConfig, UserStatus, UserStore,
+    hash_password, router,
 };
 use serde_json::{Value, json};
 use tower::ServiceExt;
+
+use crate::common::{TempDir, basic_header, sha256_hex};
 
 const TEST_HOST: &str = "lfs.test";
 /// 默认口令：21 个字符，满足 12 位下限；也是 [`shared_hash`] 缓存的那一条。
@@ -35,28 +35,6 @@ const LFS_MEDIA_TYPE: &str = "application/vnd.git-lfs+json";
 /// 32 字节全 0 的 base64url：格式合法，但服务端会话表里一定没有（等价于过期/伪造）。
 const UNKNOWN_SESSION: &str = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
 
-/// 每个用例一个临时目录；Drop 时连同 SQLite 的 `-wal` / `-shm` 一起删除。
-struct Workspace {
-    path: PathBuf,
-}
-
-impl Workspace {
-    fn new() -> Self {
-        static SEQ: AtomicU32 = AtomicU32::new(0);
-        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir()
-            .join(format!("netdisk-lfs-session-auth-{}-{seq}", std::process::id()));
-        std::fs::create_dir(&path).expect("创建临时目录");
-        Self { path }
-    }
-}
-
-impl Drop for Workspace {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.path);
-    }
-}
-
 /// 测试应用：router + 与 router 共享状态的 state（造会话用）+ 账户库句柄。
 struct TestApp {
     router: Router,
@@ -64,7 +42,7 @@ struct TestApp {
     /// `None` 表示没有接入账户库（验证 config 回落的会话路径）。
     store: Option<Arc<UserStore>>,
     /// 临时目录必须比账户库活得久。
-    _workspace: Workspace,
+    _workspace: TempDir,
 }
 
 impl TestApp {
@@ -75,8 +53,8 @@ impl TestApp {
 
     /// 在默认配置上做修改；`tweak` 在打开账户库之后、装配 router 之前执行。
     fn with(tweak: impl FnOnce(&mut Config)) -> Self {
-        let workspace = Workspace::new();
-        let db = workspace.path.join("accounts.db");
+        let workspace = TempDir::new("netdisk-lfs-session-auth");
+        let db = workspace.path().join("accounts.db");
         let store = Arc::new(UserStore::open(&db).expect("账户库应能打开"));
         let mut config = base_config(db);
         tweak(&mut config);
@@ -87,8 +65,8 @@ impl TestApp {
 
     /// 没有接入账户库的实例：`cfgadmin`（管理员）与 `olduser`（只读）只在配置里。
     fn without_accounts() -> Self {
-        let workspace = Workspace::new();
-        let db = workspace.path.join("accounts.db");
+        let workspace = TempDir::new("netdisk-lfs-session-auth");
+        let db = workspace.path().join("accounts.db");
         let mut config = base_config(db);
         add_config_user(&mut config, "cfgadmin", PASSWORD, Role::Admin);
         add_config_user(&mut config, "olduser", PASSWORD, Role::Readonly);
@@ -139,6 +117,7 @@ fn shared_hash(password: &str) -> String {
     hash_password(password).expect("哈希应成功")
 }
 
+/// 构造会话认证测试用配置：存储段沿用 bdpan 占位配置，账户库指向给定路径。
 fn base_config(db: PathBuf) -> Config {
     Config {
         server: ServerConfig {
@@ -146,13 +125,18 @@ fn base_config(db: PathBuf) -> Config {
             public_base: String::new(),
         },
         storage: StorageConfig {
-            objects_root: "/apps/bdpan/lfs".to_owned(),
-            tmp_root: "/apps/bdpan/lfs/tmp".to_owned(),
-            bdpan_bin: "/bin/true".into(),
+            backend: StorageBackend::Bdpan,
             max_object_bytes: 0,
-            max_bdpan_procs: 1,
-            bdpan_timeout_secs: 300,
-            bdpan_min_throughput_bytes_per_sec: 102_400,
+            chunk_size_bytes: DEFAULT_CHUNK_SIZE_BYTES,
+            bdpan: Some(BdpanConfig {
+                objects_root: "/apps/bdpan/lfs".to_owned(),
+                tmp_root: "/apps/bdpan/lfs/tmp".to_owned(),
+                bdpan_bin: "/bin/true".into(),
+                max_bdpan_procs: 1,
+                bdpan_timeout_secs: 300,
+                bdpan_min_throughput_bytes_per_sec: 102_400,
+            }),
+            webdav: None,
         },
         cache: CacheConfig { dir: std::env::temp_dir(), max_bytes: 0 },
         accounts: AccountsConfig { db, ..AccountsConfig::default() },
@@ -162,21 +146,11 @@ fn base_config(db: PathBuf) -> Config {
     }
 }
 
-fn sha256_hex(input: &[u8]) -> String {
-    let mut writer = Sha256Writer::new();
-    writer.update(input);
-    writer.finish()
-}
-
 fn add_config_user(config: &mut Config, name: &str, password: &str, role: Role) {
     config.auth.users.insert(
         name.to_owned(),
         UserConfig { password_sha256: sha256_hex(password.as_bytes()), role },
     );
-}
-
-fn basic_header(username: &str, password: &str) -> String {
-    format!("Basic {}", BASE64.encode(format!("{username}:{password}")))
 }
 
 /// 请求构造器：默认带 `Host`，按需加 Cookie、Basic、额外头与 JSON 体。

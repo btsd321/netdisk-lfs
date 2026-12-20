@@ -1,73 +1,84 @@
 //! `BdpanClient` / `BdpanStore` 的集成测试。
 //!
-//! bin 一律指向 `tests/fixtures/bdpan` 桩脚本，桩把远端 `/apps/bdpan/...` 映射到临时
-//! 目录——任何用例都不可能碰到真实网盘。故障注入也由桩的环境变量开关驱动，且只通过
-//! `BdpanClientConfig::with_env` 传给子进程，不改本进程环境（并行测试里那是全局竞态）。
+//! 会启动子进程的用例把 bin 指向 `tests/common/fixtures/bdpan` 桩脚本，桩把远端
+//! `/apps/bdpan/...` 映射到临时目录——任何用例都不可能碰到真实网盘。故障注入也由
+//! 桩的环境变量开关驱动，且只通过 `BdpanClientConfig::with_env` 传给子进程，不改
+//! 本进程环境（并行测试里那是全局竞态）。仅构造 `BdpanStore`、不启动子进程的用例
+//! 使用不会执行的占位路径。
 
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
+use netdisk_lfs::bdpan::BdpanBlobStore;
+use netdisk_lfs::store::{BlobError, BlobStore, Overwrite};
 use netdisk_lfs::{
-    BdpanClient, BdpanClientConfig, BdpanError, BdpanStore, ObjectStore, Oid, RetryPolicy,
-    StoreError, hash_file,
+    BdpanClient, BdpanConfig, BdpanError, BdpanStore, ConfigError, ObjectStore, Oid, RetryPolicy,
+    StorageBackend, StorageConfig, StoreError,
 };
 
-/// 与 `specs/storage.md` 一致的两个远端根；桩负责把它们映射到本地临时目录。
-const REMOTE_OBJECTS_ROOT: &str = "/apps/bdpan/lfs";
-const REMOTE_TMP_ROOT: &str = "/apps/bdpan/lfs/tmp";
-
-/// 防止同进程并发构造的临时目录互相碰撞。
-static TEMP_SEQ: AtomicU32 = AtomicU32::new(0);
-
-/// 集成测试自己的临时目录；离开作用域即清理。
-struct TempDir {
-    path: PathBuf,
-}
-
-impl TempDir {
-    fn new(prefix: &str) -> Self {
-        let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!("{prefix}-{}-{seq}", std::process::id()));
-        fs::create_dir(&path).expect("创建临时目录");
-        Self { path }
-    }
-
-    fn path(&self) -> &Path {
-        &self.path
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        if let Err(err) = fs::remove_dir_all(&self.path) {
-            eprintln!("清理临时目录 {} 失败：{err}", self.path.display());
-        }
-    }
-}
-
-/// 桩脚本路径（编译期确定，不依赖运行时工作目录）。
-fn fixture_bin() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/bdpan")
-}
+use crate::common::fake::bdpan::{FakeBdpan, REMOTE_OBJECTS_ROOT, REMOTE_TMP_ROOT};
 
 /// 一套桩环境：本地「网盘」根、调用日志与临时工作区。
 struct Fixture {
-    dir: TempDir,
-    /// 桩的网盘根：远端 `/apps/bdpan/` 映射到这里。
-    remote: PathBuf,
-    call_log: PathBuf,
+    bdpan: FakeBdpan,
+}
+
+/// 构造测试用存储配置：`[storage.bdpan]` 指向占位可执行文件，并指定分片阈值。
+fn bdpan_storage_config(chunk_size_bytes: u64) -> StorageConfig {
+    StorageConfig {
+        backend: StorageBackend::Bdpan,
+        max_object_bytes: 0,
+        chunk_size_bytes,
+        bdpan: Some(BdpanConfig {
+            objects_root: REMOTE_OBJECTS_ROOT.to_owned(),
+            tmp_root: REMOTE_TMP_ROOT.to_owned(),
+            bdpan_bin: PathBuf::from("/nonexistent/bdpan"),
+            max_bdpan_procs: 1,
+            bdpan_timeout_secs: 300,
+            bdpan_min_throughput_bytes_per_sec: 102_400,
+        }),
+        webdav: None,
+    }
+}
+
+/// 兼容入口 `BdpanStore::from_storage` 应读取嵌套 bdpan 段与 `chunk_size_bytes`。
+#[test]
+fn given_nested_storage_config_when_bdpan_store_from_storage_then_chunk_size_applied() {
+    let storage = bdpan_storage_config(4096);
+
+    let store = BdpanStore::from_storage(&storage).expect("嵌套 bdpan 配置应可构造");
+
+    assert_eq!(store.chunk_size_bytes(), 4096);
+}
+
+/// 缺少 `[storage.bdpan]` 时兼容入口返回配置错误而不是 panic。
+#[test]
+fn given_storage_without_bdpan_section_when_bdpan_store_from_storage_then_config_error() {
+    let mut storage = bdpan_storage_config(4096);
+    storage.bdpan = None;
+
+    let err = BdpanStore::from_storage(&storage).expect_err("缺少 bdpan 段应报错");
+
+    assert!(matches!(err, ConfigError::Invalid(_)), "实际错误：{err}");
+    assert!(err.to_string().contains("[storage.bdpan]"), "实际错误：{err}");
+}
+
+/// `chunk_size_bytes = 0` 时兼容入口返回包含字段名的配置错误。
+#[test]
+fn given_zero_chunk_size_when_bdpan_store_from_storage_then_config_error() {
+    let storage = bdpan_storage_config(0);
+
+    let err = BdpanStore::from_storage(&storage).expect_err("0 分片阈值应报错");
+
+    assert!(matches!(err, ConfigError::Invalid(_)), "实际错误：{err}");
+    assert!(err.to_string().contains("chunk_size_bytes"), "实际错误：{err}");
 }
 
 impl Fixture {
     fn new() -> Self {
-        let dir = TempDir::new("netdisk-lfs-bdpan");
-        let remote = dir.path().join("remote");
-        fs::create_dir_all(remote.join("lfs/tmp")).expect("创建桩网盘目录");
-        let call_log = dir.path().join("calls.log");
-        Self { dir, remote, call_log }
+        Self { bdpan: FakeBdpan::new() }
     }
 
     /// 构造指向桩的客户端；`extra_env` 用于按用例注入故障开关。
@@ -77,21 +88,12 @@ impl Fixture {
         retry: RetryPolicy,
         extra_env: &[(&str, &str)],
     ) -> BdpanClient {
-        let mut config = BdpanClientConfig::new(fixture_bin())
-            .with_timeout(timeout)
-            .with_retry(retry)
-            .with_max_procs(4)
-            .with_env("FAKE_BDPAN_ROOT", self.remote.as_os_str().to_owned())
-            .with_env("FAKE_BDPAN_CALL_LOG", self.call_log.as_os_str().to_owned());
-        for (key, value) in extra_env {
-            config = config.with_env(*key, *value);
-        }
-        BdpanClient::new(config)
+        self.bdpan.client(timeout, retry, extra_env)
     }
 
     /// 默认 store：30s 超时、不重试（重试单独成用例），避免失败用例白等 21 秒。
     fn store(&self, extra_env: &[(&str, &str)]) -> BdpanStore {
-        self.store_with(Duration::from_secs(30), RetryPolicy::none(), extra_env)
+        self.bdpan.store(extra_env)
     }
 
     fn store_with(
@@ -100,45 +102,37 @@ impl Fixture {
         retry: RetryPolicy,
         extra_env: &[(&str, &str)],
     ) -> BdpanStore {
-        BdpanStore::new(
-            self.client(timeout, retry, extra_env),
-            REMOTE_OBJECTS_ROOT,
-            REMOTE_TMP_ROOT,
-        )
+        self.bdpan.store_with(timeout, retry, extra_env)
+    }
+
+    /// 直接指向桩的原始文件层，用于 `BlobStore` 层用例。
+    fn blob(&self) -> BdpanBlobStore {
+        self.bdpan.blob()
+    }
+
+    /// 本地临时工作区路径（写夹具/下载目标用）。
+    fn workspace_path(&self) -> &Path {
+        self.bdpan.workspace_path()
     }
 
     /// 桩网盘里的本地路径（`relative` 相对 `/apps/bdpan/lfs/`）。
     fn remote_path(&self, relative: &str) -> PathBuf {
-        self.remote.join("lfs").join(relative)
+        self.bdpan.remote_path(relative)
     }
 
     /// 对象的最终远端落点，按 oid 两段分片。
     fn object_remote_path(&self, oid: &Oid) -> PathBuf {
-        let (first, second) = oid.shards();
-        self.remote_path(&format!("objects/{first}/{second}/{oid}"))
+        self.bdpan.object_remote_path(oid)
     }
 
     /// 写一个本地夹具文件并返回 `(oid, 路径)`；内容寻址要求 oid 就是内容哈希。
     async fn source(&self, name: &str, contents: &[u8]) -> (Oid, PathBuf) {
-        let path = self.dir.path().join(name);
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent).expect("创建夹具目录");
-        }
-        fs::write(&path, contents).expect("写入夹具");
-        let digest = hash_file(&path).await.expect("计算夹具哈希");
-        (Oid::parse(&digest).expect("合法 oid"), path)
+        crate::common::fixture(self.workspace_path(), name, contents).await
     }
 
     /// 桩记录的某子命令调用参数；没有日志时返回空表。
     fn calls(&self, command: &str) -> Vec<String> {
-        let Ok(text) = fs::read_to_string(&self.call_log) else {
-            return Vec::new();
-        };
-        text.lines()
-            .filter_map(|line| line.split_once('\t'))
-            .filter(|(name, _)| *name == command)
-            .map(|(_, args)| args.to_owned())
-            .collect()
+        self.bdpan.calls(command)
     }
 }
 
@@ -155,7 +149,7 @@ async fn given_content_when_put_exists_fetch_delete_then_roundtrip() {
     assert!(fixture.object_remote_path(&oid).is_file(), "对象应落在分片路径上");
     assert!(!fixture.remote_path(&format!("tmp/{oid}")).exists(), "中转文件应已被 mv 走");
 
-    let dest = fixture.dir.path().join("out/payload.bin");
+    let dest = fixture.workspace_path().join("out/payload.bin");
     store.fetch(&oid, &dest).await.expect("下载对象");
     assert_eq!(tokio::fs::read(&dest).await.expect("读回"), contents);
 
@@ -194,7 +188,7 @@ async fn given_unknown_oid_when_exists_then_none_and_fetch_not_found() {
 
     assert!(store.exists(&oid).await.expect("探测不算错误").is_none());
     let err = store
-        .fetch(&oid, &fixture.dir.path().join("missing.bin"))
+        .fetch(&oid, &fixture.workspace_path().join("missing.bin"))
         .await
         .expect_err("缺失对象应报 NotFound");
     assert!(matches!(err, StoreError::NotFound { .. }), "实际错误：{err}");
@@ -204,7 +198,7 @@ async fn given_unknown_oid_when_exists_then_none_and_fetch_not_found() {
 async fn given_dirty_source_when_put_then_hash_mismatch_without_touching_remote() {
     let fixture = Fixture::new();
     let store = fixture.store(&[]);
-    let dirty = fixture.dir.path().join("dirty.bin");
+    let dirty = fixture.workspace_path().join("dirty.bin");
     fs::write(&dirty, b"dirty").expect("写脏文件");
     let claimed = Oid::parse(&"c".repeat(64)).expect("合法 oid");
 
@@ -224,7 +218,7 @@ async fn given_silent_truncate_when_fetch_then_hash_mismatch_and_dest_removed() 
     fixture.store(&[]).put(&oid, &source).await.expect("写入对象");
 
     let store = fixture.store(&[("FAKE_BDPAN_SILENT_TRUNCATE", "1")]);
-    let dest = fixture.dir.path().join("out/truncate.bin");
+    let dest = fixture.workspace_path().join("out/truncate.bin");
     let err = store.fetch(&oid, &dest).await.expect_err("截断内容应被哈希抓住");
 
     assert!(matches!(err, StoreError::HashMismatch { .. }), "实际错误：{err}");
@@ -315,7 +309,7 @@ async fn given_four_oids_when_concurrent_put_and_fetch_then_no_cross_talk() {
     let mut readers = Vec::new();
     for (oid, contents) in written {
         let store = Arc::clone(&store);
-        let dest = fixture.dir.path().join(format!("out/{oid}.bin"));
+        let dest = fixture.workspace_path().join(format!("out/{oid}.bin"));
         readers.push(tokio::spawn(async move {
             store.fetch(&oid, &dest).await.expect("并发下载");
             (dest, contents)
@@ -462,4 +456,113 @@ async fn given_logged_in_stub_when_whoami_then_ok() {
     let client = fixture.client(Duration::from_secs(30), RetryPolicy::none(), &[]);
 
     client.whoami().await.expect("桩的登录态应正常");
+}
+
+#[tokio::test]
+async fn given_missing_remote_when_blob_stat_get_delete_then_none_not_found_idempotent() {
+    let fixture = Fixture::new();
+    let blob = fixture.blob();
+    let remote = format!("{REMOTE_TMP_ROOT}/missing.bin");
+
+    assert_eq!(blob.stat(&remote).await.expect("探测不算错误"), None);
+    let err = blob
+        .get_file(&remote, &fixture.workspace_path().join("missing-out.bin"), 10)
+        .await
+        .expect_err("缺失远端文件应报 NotFound");
+    assert!(matches!(err, BlobError::NotFound { .. }), "实际错误：{err}");
+    blob.delete(&remote).await.expect("删除不存在的远端文件应幂等成功");
+}
+
+#[tokio::test]
+async fn given_taken_remote_name_when_blob_put_file_then_already_exists_and_stray_cleaned() {
+    let fixture = Fixture::new();
+    let blob = fixture.blob();
+    let (_, source) = fixture.source("local.bin", b"new bytes").await;
+    let remote = format!("{REMOTE_TMP_ROOT}/occupied.bin");
+    fs::write(fixture.remote_path("tmp/occupied.bin"), b"old").expect("摆一个已有远端文件");
+
+    let err = blob.put_file(&remote, &source).await.expect_err("同名上传应报冲突");
+
+    assert!(matches!(err, BlobError::AlreadyExists { .. }), "实际错误：{err}");
+    assert_eq!(
+        fs::read(fixture.remote_path("tmp/occupied.bin")).expect("读旧文件"),
+        b"old",
+        "冲突不得覆盖已有远端文件"
+    );
+    let leftovers: Vec<String> = fs::read_dir(fixture.remote_path("tmp"))
+        .expect("列 tmp")
+        .filter_map(Result::ok)
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .filter(|name| name.starts_with("occupied.bin"))
+        .collect();
+    assert_eq!(leftovers, vec!["occupied.bin".to_owned()], "被改名的副本应被清理：{leftovers:?}");
+}
+
+#[tokio::test]
+async fn given_existing_destination_when_blob_move_file_forbid_then_already_exists() {
+    let fixture = Fixture::new();
+    let blob = fixture.blob();
+    fs::write(fixture.remote_path("tmp/move.bin"), b"src").expect("写待移动文件");
+    fs::create_dir_all(fixture.remote_path("objects/ff/ff")).expect("建目标目录");
+    fs::write(fixture.remote_path("objects/ff/ff/move.bin"), b"dst").expect("写目标文件");
+
+    let err = blob
+        .move_file(
+            &format!("{REMOTE_TMP_ROOT}/move.bin"),
+            &format!("{REMOTE_OBJECTS_ROOT}/objects/ff/ff/move.bin"),
+            Overwrite::Forbid,
+        )
+        .await
+        .expect_err("目标已存在且不允许覆盖应报冲突");
+
+    assert!(matches!(err, BlobError::AlreadyExists { .. }), "实际错误：{err}");
+    assert_eq!(fs::read(fixture.remote_path("tmp/move.bin")).expect("源文件仍在"), b"src");
+    assert_eq!(fs::read(fixture.remote_path("objects/ff/ff/move.bin")).expect("目标未变"), b"dst");
+}
+
+#[tokio::test]
+async fn given_existing_destination_when_blob_move_file_allow_then_replaced() {
+    let fixture = Fixture::new();
+    let blob = fixture.blob();
+    fs::write(fixture.remote_path("tmp/replace.bin"), b"new").expect("写待移动文件");
+    fs::create_dir_all(fixture.remote_path("objects/ee/ee")).expect("建目标目录");
+    fs::write(fixture.remote_path("objects/ee/ee/replace.bin"), b"old").expect("写旧目标文件");
+
+    blob.move_file(
+        &format!("{REMOTE_TMP_ROOT}/replace.bin"),
+        &format!("{REMOTE_OBJECTS_ROOT}/objects/ee/ee/replace.bin"),
+        Overwrite::Allow,
+    )
+    .await
+    .expect("允许覆盖时应替换目标");
+
+    assert!(!fixture.remote_path("tmp/replace.bin").exists(), "源文件应被移走");
+    assert_eq!(
+        fs::read(fixture.remote_path("objects/ee/ee/replace.bin")).expect("读新目标"),
+        b"new"
+    );
+}
+
+#[tokio::test]
+async fn given_missing_source_when_blob_move_file_allow_then_not_found_and_target_kept() {
+    let fixture = Fixture::new();
+    let blob = fixture.blob();
+    fs::create_dir_all(fixture.remote_path("objects/dd/dd")).expect("建目标目录");
+    fs::write(fixture.remote_path("objects/dd/dd/missing.bin"), b"keep").expect("写已有目标");
+
+    let err = blob
+        .move_file(
+            &format!("{REMOTE_TMP_ROOT}/missing.bin"),
+            &format!("{REMOTE_OBJECTS_ROOT}/objects/dd/dd/missing.bin"),
+            Overwrite::Allow,
+        )
+        .await
+        .expect_err("源不存在应报 NotFound");
+
+    assert!(matches!(err, BlobError::NotFound { .. }), "实际错误：{err}");
+    assert_eq!(
+        fs::read(fixture.remote_path("objects/dd/dd/missing.bin")).expect("已有目标应保留"),
+        b"keep",
+        "源不存在时不得删除已有目标"
+    );
 }

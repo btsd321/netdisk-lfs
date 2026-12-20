@@ -7,23 +7,23 @@
 //! 覆盖的路径就不建库内账户；同一条口令在整个测试二进制里只哈希一次（[`shared_hash`]）。
 
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use axum::Router;
 use axum::body::Body;
 use axum::http::header::{self, COOKIE};
 use axum::http::{HeaderMap, Method, Request, StatusCode};
-use base64::Engine;
-use base64::engine::general_purpose::STANDARD as BASE64;
 use http_body_util::BodyExt;
 use netdisk_lfs::{
-    AccountsConfig, AppState, AuthConfig, CacheConfig, Config, FakeStore, ObjectStore,
-    RegistrationPolicy, Role, RuntimeEnv, SESSION_COOKIE_NAME, ServerConfig, SessionId,
-    Sha256Writer, StorageConfig, UserConfig, UserStatus, UserStore, hash_password, router,
+    AccountsConfig, AppState, AuthConfig, BdpanConfig, CacheConfig, Config,
+    DEFAULT_CHUNK_SIZE_BYTES, FakeStore, ObjectStore, RegistrationPolicy, Role, RuntimeEnv,
+    SESSION_COOKIE_NAME, ServerConfig, SessionId, StorageBackend, StorageConfig, UserConfig,
+    UserStatus, UserStore, hash_password, router,
 };
 use serde_json::Value;
 use tower::ServiceExt;
+
+use crate::common::{TempDir, basic_header, sha256_hex};
 
 const TEST_HOST: &str = "lfs.test";
 /// 默认口令：21 个字符，满足 12 位下限；也是 [`shared_hash`] 缓存的那一条。
@@ -32,28 +32,6 @@ const LFS_MEDIA_TYPE: &str = "application/vnd.git-lfs+json";
 /// 登录失败与「账户未激活」共用的文案（两条路径必须一模一样）。
 const LOGIN_FAILED_MESSAGE: &str = "用户名或口令错误，或账户未激活";
 
-/// 每个用例一个临时目录；Drop 时连同 SQLite 的 `-wal` / `-shm` 一起删除。
-struct Workspace {
-    path: PathBuf,
-}
-
-impl Workspace {
-    fn new() -> Self {
-        static SEQ: AtomicU32 = AtomicU32::new(0);
-        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir()
-            .join(format!("netdisk-lfs-login-page-{}-{seq}", std::process::id()));
-        std::fs::create_dir(&path).expect("创建临时目录");
-        Self { path }
-    }
-}
-
-impl Drop for Workspace {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.path);
-    }
-}
-
 /// 测试应用：router + 与 router 共享状态的 state（造会话/查会话数用）+ 账户库句柄。
 struct TestApp {
     router: Router,
@@ -61,7 +39,7 @@ struct TestApp {
     /// `None` 表示没有接入账户库（验证 config 回落的登录路径）。
     store: Option<Arc<UserStore>>,
     /// 临时目录必须比账户库活得久。
-    _workspace: Workspace,
+    _workspace: TempDir,
 }
 
 impl TestApp {
@@ -72,8 +50,8 @@ impl TestApp {
 
     /// 在默认配置上做修改；`tweak` 在打开账户库之后、装配 router 之前执行。
     fn with(tweak: impl FnOnce(&mut Config)) -> Self {
-        let workspace = Workspace::new();
-        let db = workspace.path.join("accounts.db");
+        let workspace = TempDir::new("netdisk-lfs-login-page");
+        let db = workspace.path().join("accounts.db");
         let store = Arc::new(UserStore::open(&db).expect("账户库应能打开"));
         let mut config = base_config(db);
         tweak(&mut config);
@@ -84,8 +62,8 @@ impl TestApp {
 
     /// 没有接入账户库的实例：`cfgadmin`（管理员）只在配置里，用于 config 回落的登录。
     fn without_accounts() -> Self {
-        let workspace = Workspace::new();
-        let db = workspace.path.join("accounts.db");
+        let workspace = TempDir::new("netdisk-lfs-login-page");
+        let db = workspace.path().join("accounts.db");
         let mut config = base_config(db);
         add_config_user(&mut config, "cfgadmin", PASSWORD, Role::Admin);
         let backend: Arc<dyn ObjectStore> = Arc::new(FakeStore::new());
@@ -128,6 +106,7 @@ fn shared_hash(password: &str) -> String {
     hash_password(password).expect("哈希应成功")
 }
 
+/// 构造登录页测试用配置：存储段沿用 bdpan 占位配置，账户库指向给定路径。
 fn base_config(db: PathBuf) -> Config {
     Config {
         server: ServerConfig {
@@ -135,13 +114,18 @@ fn base_config(db: PathBuf) -> Config {
             public_base: String::new(),
         },
         storage: StorageConfig {
-            objects_root: "/apps/bdpan/lfs".to_owned(),
-            tmp_root: "/apps/bdpan/lfs/tmp".to_owned(),
-            bdpan_bin: "/bin/true".into(),
+            backend: StorageBackend::Bdpan,
             max_object_bytes: 0,
-            max_bdpan_procs: 1,
-            bdpan_timeout_secs: 300,
-            bdpan_min_throughput_bytes_per_sec: 102_400,
+            chunk_size_bytes: DEFAULT_CHUNK_SIZE_BYTES,
+            bdpan: Some(BdpanConfig {
+                objects_root: "/apps/bdpan/lfs".to_owned(),
+                tmp_root: "/apps/bdpan/lfs/tmp".to_owned(),
+                bdpan_bin: "/bin/true".into(),
+                max_bdpan_procs: 1,
+                bdpan_timeout_secs: 300,
+                bdpan_min_throughput_bytes_per_sec: 102_400,
+            }),
+            webdav: None,
         },
         cache: CacheConfig { dir: std::env::temp_dir(), max_bytes: 0 },
         accounts: AccountsConfig { db, ..AccountsConfig::default() },
@@ -151,21 +135,11 @@ fn base_config(db: PathBuf) -> Config {
     }
 }
 
-fn sha256_hex(input: &[u8]) -> String {
-    let mut writer = Sha256Writer::new();
-    writer.update(input);
-    writer.finish()
-}
-
 fn add_config_user(config: &mut Config, name: &str, password: &str, role: Role) {
     config.auth.users.insert(
         name.to_owned(),
         UserConfig { password_sha256: sha256_hex(password.as_bytes()), role },
     );
-}
-
-fn basic_header(username: &str, password: &str) -> String {
-    format!("Basic {}", BASE64.encode(format!("{username}:{password}")))
 }
 
 /// 表单值的百分号编码：只用于本文件的短字段（空格、`:`、`&`、`=` 等）。

@@ -37,6 +37,51 @@ pub(crate) struct PartSweep {
     pub(crate) bytes: u64,
 }
 
+/// 一个待缓存预算收敛的 `*.part` 文件。
+#[derive(Debug, Clone)]
+pub(crate) struct PartEntry {
+    /// 文件路径。
+    pub(crate) path: PathBuf,
+    /// 文件大小（字节）。
+    pub(crate) size: u64,
+    /// 最后修改时间；不可读时为 `None`。
+    pub(crate) modified: Option<SystemTime>,
+}
+
+/// 递归扫描目录下所有 `*.part` 文件（含分片 sidecar），供运行时预算收敛使用。
+pub(crate) async fn scan_parts(dir: &Path) -> io::Result<Vec<PartEntry>> {
+    let mut parts = Vec::new();
+    let mut pending = vec![dir.to_path_buf()];
+    while let Some(current) = pending.pop() {
+        let mut entries = match fs::read_dir(&current).await {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == ErrorKind::NotFound => continue,
+            Err(error) => return Err(error),
+        };
+        while let Some(entry) = entries.next_entry().await? {
+            let file_type = entry.file_type().await?;
+            if file_type.is_dir() {
+                pending.push(entry.path());
+                continue;
+            }
+            if !file_type.is_file() {
+                continue;
+            }
+            let path = entry.path();
+            if path.extension().is_none_or(|ext| ext != PART_EXTENSION) {
+                continue;
+            }
+            let meta = match entry.metadata().await {
+                Ok(meta) => meta,
+                Err(error) if error.kind() == ErrorKind::NotFound => continue,
+                Err(error) => return Err(error),
+            };
+            parts.push(PartEntry { path, size: meta.len(), modified: meta.modified().ok() });
+        }
+    }
+    Ok(parts)
+}
+
 /// 扫描缓存目录，按对象最后修改时间升序返回 `(oid, size)`。
 ///
 /// 只认「路径正好是 `<root>/<aa>/<bb>/<oid>`」的文件：

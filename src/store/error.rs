@@ -40,6 +40,19 @@ pub enum StoreError {
         #[source]
         source: Option<Box<dyn std::error::Error + Send + Sync>>,
     },
+    /// 传输被暂时性故障中断（网络、超时、429/5xx、响应体截断等），可以重试或续传。
+    ///
+    /// 对下载来说，调用方传入的 `dest` 里已写入的前缀仍然有效，下一次请求可以从
+    /// 这个长度继续；`NotFound`、`HashMismatch`、损坏清单和永久 4xx 不属于此变体，
+    /// 遇到它们时必须丢弃未完成的本地文件。
+    #[error("存储传输中断，可续传：{message}")]
+    Interrupted {
+        /// 中断原因的人类可读描述。
+        message: String,
+        /// 原始错误，保留 source 链供排查。
+        #[source]
+        source: Option<Box<dyn std::error::Error + Send + Sync>>,
+    },
     /// 本地文件系统操作失败。
     #[error("本地文件 {path} 操作失败")]
     Io {
@@ -70,6 +83,13 @@ impl StoreError {
     /// 期望值恒为 oid 本身，集中在这里构造，后端实现不会传错。
     pub fn hash_mismatch(oid: &Oid, actual: &str) -> Self {
         Self::HashMismatch { oid: oid.clone(), actual: actual.to_owned() }
+    }
+
+    /// 是否为可重试/可续传的暂时性传输失败。
+    ///
+    /// 缓存层据此决定下载中转文件：可续传失败保留 `.part`，其它失败删除。
+    pub fn is_resumable(&self) -> bool {
+        matches!(self, Self::Interrupted { .. })
     }
 }
 

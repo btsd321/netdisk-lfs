@@ -14,15 +14,16 @@ use axum::Router;
 use axum::body::Body;
 use axum::http::header;
 use axum::http::{HeaderMap, Method, Request, StatusCode};
-use base64::Engine;
-use base64::engine::general_purpose::STANDARD as BASE64;
 use http_body_util::BodyExt;
 use netdisk_lfs::{
-    AccountsConfig, AppState, AuthConfig, CacheConfig, Config, FakeStore, ObjectStore, Oid, Role,
-    RuntimeEnv, ServerConfig, Sha256Writer, StorageConfig, UserConfig, router,
+    AccountsConfig, AppState, AuthConfig, BdpanConfig, CacheConfig, Config,
+    DEFAULT_CHUNK_SIZE_BYTES, FakeStore, ObjectStore, Oid, Role, RuntimeEnv, ServerConfig,
+    StorageBackend, StorageConfig, UserConfig, router,
 };
 use serde_json::{Value, json};
 use tower::ServiceExt;
+
+use crate::common::{basic_header, header_str, request, request_with_body, sha256_hex};
 
 const LFS_MEDIA_TYPE: &str = "application/vnd.git-lfs+json";
 const OCTET_STREAM: &str = "application/octet-stream";
@@ -101,12 +102,7 @@ impl TestApp {
     }
 }
 
-fn sha256_hex(input: &[u8]) -> String {
-    let mut writer = Sha256Writer::new();
-    writer.update(input);
-    writer.finish()
-}
-
+/// 构造传输测试用配置：存储段沿用 bdpan 占位配置并指定单对象上限。
 fn test_config(data_dir: &Path, max_object_bytes: u64) -> Config {
     let mut auth_users = BTreeMap::new();
     for (name, role) in USERS {
@@ -121,13 +117,18 @@ fn test_config(data_dir: &Path, max_object_bytes: u64) -> Config {
             public_base: String::new(),
         },
         storage: StorageConfig {
-            objects_root: "/apps/bdpan/lfs".to_owned(),
-            tmp_root: "/apps/bdpan/lfs/tmp".to_owned(),
-            bdpan_bin: "/bin/true".into(),
+            backend: StorageBackend::Bdpan,
             max_object_bytes,
-            max_bdpan_procs: 1,
-            bdpan_timeout_secs: 300,
-            bdpan_min_throughput_bytes_per_sec: 102_400,
+            chunk_size_bytes: DEFAULT_CHUNK_SIZE_BYTES,
+            bdpan: Some(BdpanConfig {
+                objects_root: "/apps/bdpan/lfs".to_owned(),
+                tmp_root: "/apps/bdpan/lfs/tmp".to_owned(),
+                bdpan_bin: "/bin/true".into(),
+                max_bdpan_procs: 1,
+                bdpan_timeout_secs: 300,
+                bdpan_min_throughput_bytes_per_sec: 102_400,
+            }),
+            webdav: None,
         },
         cache: CacheConfig { dir: data_dir.join("cache"), max_bytes: 1024 },
         accounts: AccountsConfig { db: data_dir.join("accounts.db"), ..AccountsConfig::default() },
@@ -135,10 +136,6 @@ fn test_config(data_dir: &Path, max_object_bytes: u64) -> Config {
         runtime_env: RuntimeEnv::Dev,
         data_dir: Some(data_dir.to_path_buf()),
     }
-}
-
-fn basic_header(username: &str, password: &str) -> String {
-    format!("Basic {}", BASE64.encode(format!("{username}:{password}")))
 }
 
 fn object_uri(oid: &Oid) -> String {
@@ -149,18 +146,6 @@ fn verify_uri(oid: &Oid) -> String {
     format!("/lfs/objects/{oid}/verify")
 }
 
-fn request(method: Method, uri: &str, auth: Option<&str>) -> Request<Body> {
-    request_with_body(method, uri, auth, Body::empty())
-}
-
-fn request_with_body(method: Method, uri: &str, auth: Option<&str>, body: Body) -> Request<Body> {
-    let mut builder = Request::builder().method(method).uri(uri);
-    if let Some(auth) = auth {
-        builder = builder.header(header::AUTHORIZATION, auth);
-    }
-    builder.body(body).expect("构造请求")
-}
-
 fn verify_request(oid: &Oid, auth: Option<&str>, body: &str) -> Request<Body> {
     let mut request =
         request_with_body(Method::POST, &verify_uri(oid), auth, Body::from(body.to_owned()));
@@ -168,13 +153,6 @@ fn verify_request(oid: &Oid, auth: Option<&str>, body: &str) -> Request<Body> {
         .headers_mut()
         .insert(header::CONTENT_TYPE, header::HeaderValue::from_static(LFS_MEDIA_TYPE));
     request
-}
-
-fn header_str<'a>(headers: &'a HeaderMap, name: &str) -> &'a str {
-    headers
-        .get(name)
-        .and_then(|value| value.to_str().ok())
-        .unwrap_or_else(|| panic!("缺少响应头 {name}"))
 }
 
 /// 断言错误体符合 api.md：LFS 媒体类型、message 非空、request id 与响应头一致。
@@ -319,7 +297,7 @@ async fn given_body_over_limit_when_put_then_422_and_no_object_no_leftover() {
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
     assert!(
         body["message"].as_str().is_some_and(|message| message.contains("上限")),
-        "错误信息应说明单文件上限：{body}"
+        "错误信息应说明单对象上限：{body}"
     );
     assert_error_contract(&headers, &body);
     app.assert_absent(&oid).await;

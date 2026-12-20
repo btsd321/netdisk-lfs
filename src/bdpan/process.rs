@@ -19,10 +19,9 @@ use tokio::process::Command;
 use tokio::sync::Semaphore;
 use tracing::{Instrument, warn};
 
-use crate::bdpan::DurationTimer;
 use crate::bdpan::parse::{self, LsEntry, ShapeError, Status};
-use crate::config::StorageConfig;
-use crate::store::Quota;
+use crate::config::BdpanConfig;
+use crate::store::{DurationTimer, Quota};
 
 /// `bdpan` 调用失败的原因。
 ///
@@ -244,11 +243,11 @@ impl BdpanClientConfig {
         }
     }
 
-    /// 从 `[storage]` 配置构造：可执行路径、并发许可数、命令超时与最低吞吐都取配置值。
+    /// 从 `[storage.bdpan]` 段构造：可执行路径、并发许可数、命令超时与最低吞吐都取配置值。
     ///
     /// `bdpan_timeout_secs = 0` 映射为「不设超时」；重试策略仍用默认值
     /// （需要调整时用 [`BdpanClientConfig::with_retry`] 覆盖）。
-    pub fn from_storage(storage: &StorageConfig) -> Self {
+    pub fn from_storage(storage: &BdpanConfig) -> Self {
         let timeout = match storage.bdpan_timeout_secs {
             0 => None,
             secs => Some(Duration::from_secs(secs)),
@@ -338,8 +337,8 @@ impl BdpanClient {
         }
     }
 
-    /// 从 `[storage]` 配置构造。
-    pub fn from_storage(storage: &StorageConfig) -> Self {
+    /// 从 `[storage.bdpan]` 段构造。
+    pub fn from_storage(storage: &BdpanConfig) -> Self {
         Self::new(BdpanClientConfig::from_storage(storage))
     }
 
@@ -707,9 +706,33 @@ mod tests {
         BdpanClient, BdpanClientConfig, BdpanError, ProcessOutput, RetryPolicy, classify,
         interpret, whoami_flag,
     };
+    use crate::config::BdpanConfig;
 
     use std::path::PathBuf;
     use std::time::Duration;
+
+    /// `from_storage` 应读取 `[storage.bdpan]` 的路径、并发、超时与吞吐，0 超时映射为不设超时。
+    #[test]
+    fn given_bdpan_config_when_from_storage_then_fields_mapped() {
+        let config = BdpanConfig {
+            objects_root: "/apps/bdpan/lfs".to_owned(),
+            tmp_root: "/apps/bdpan/lfs/tmp".to_owned(),
+            bdpan_bin: PathBuf::from("/usr/local/bin/bdpan"),
+            max_bdpan_procs: 7,
+            bdpan_timeout_secs: 42,
+            bdpan_min_throughput_bytes_per_sec: 2048,
+        };
+
+        let client_config = BdpanClientConfig::from_storage(&config);
+
+        assert_eq!(client_config.bin, PathBuf::from("/usr/local/bin/bdpan"));
+        assert_eq!(client_config.max_procs, 7);
+        assert_eq!(client_config.timeout, Some(Duration::from_secs(42)));
+        assert_eq!(client_config.min_throughput_bytes_per_sec, 2048);
+        let mut zero_timeout = config.clone();
+        zero_timeout.bdpan_timeout_secs = 0;
+        assert_eq!(BdpanClientConfig::from_storage(&zero_timeout).timeout, None);
+    }
 
     #[test]
     fn given_whoami_flag_when_missing_or_non_boolean_then_fail_safe() {

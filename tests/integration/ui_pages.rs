@@ -9,7 +9,6 @@
 
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU32, Ordering};
 
 use axum::Router;
 use axum::body::Body;
@@ -19,49 +18,30 @@ use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use http_body_util::BodyExt;
 use netdisk_lfs::{
-    AccountsConfig, AppState, AuthConfig, CacheConfig, Config, FakeStore, ObjectStore, Role,
-    RuntimeEnv, SESSION_COOKIE_NAME, ServerConfig, SessionId, Sha256Writer, StorageConfig,
-    UserConfig, UserStatus, UserStore, router,
+    AccountsConfig, AppState, AuthConfig, BdpanConfig, CacheConfig, Config,
+    DEFAULT_CHUNK_SIZE_BYTES, FakeStore, ObjectStore, Role, RuntimeEnv, SESSION_COOKIE_NAME,
+    ServerConfig, SessionId, Sha256Writer, StorageBackend, StorageConfig, UserConfig, UserStatus,
+    UserStore, router,
 };
 use tower::ServiceExt;
 
+use crate::common::TempDir;
+
 const TEST_HOST: &str = "lfs.test";
 const PASSWORD: &str = "correct horse battery";
-
-/// 每个用例一个临时目录；Drop 时连同 SQLite 的 `-wal` / `-shm` 一起删除。
-struct Workspace {
-    path: PathBuf,
-}
-
-impl Workspace {
-    fn new() -> Self {
-        static SEQ: AtomicU32 = AtomicU32::new(0);
-        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
-        let path =
-            std::env::temp_dir().join(format!("netdisk-lfs-ui-pages-{}-{seq}", std::process::id()));
-        std::fs::create_dir(&path).expect("创建临时目录");
-        Self { path }
-    }
-}
-
-impl Drop for Workspace {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.path);
-    }
-}
 
 /// 测试应用：账户库 + 两个 config 用户（`root` 管理员、`alice` 读写）。
 struct TestApp {
     router: Router,
     state: AppState,
     store: Arc<UserStore>,
-    _workspace: Workspace,
+    _workspace: TempDir,
 }
 
 impl TestApp {
     fn new() -> Self {
-        let workspace = Workspace::new();
-        let db = workspace.path.join("accounts.db");
+        let workspace = TempDir::new("netdisk-lfs-ui-pages");
+        let db = workspace.path().join("accounts.db");
         let store = Arc::new(UserStore::open(&db).expect("账户库应能打开"));
         let mut config = base_config(db);
         add_config_user(&mut config, "root", Role::Admin);
@@ -93,6 +73,7 @@ impl TestApp {
     }
 }
 
+/// 构造页面测试用配置：存储段沿用 bdpan 占位配置，账户库指向给定路径。
 fn base_config(db: PathBuf) -> Config {
     Config {
         server: ServerConfig {
@@ -100,13 +81,18 @@ fn base_config(db: PathBuf) -> Config {
             public_base: String::new(),
         },
         storage: StorageConfig {
-            objects_root: "/apps/bdpan/lfs".to_owned(),
-            tmp_root: "/apps/bdpan/lfs/tmp".to_owned(),
-            bdpan_bin: "/bin/true".into(),
+            backend: StorageBackend::Bdpan,
             max_object_bytes: 0,
-            max_bdpan_procs: 1,
-            bdpan_timeout_secs: 300,
-            bdpan_min_throughput_bytes_per_sec: 102_400,
+            chunk_size_bytes: DEFAULT_CHUNK_SIZE_BYTES,
+            bdpan: Some(BdpanConfig {
+                objects_root: "/apps/bdpan/lfs".to_owned(),
+                tmp_root: "/apps/bdpan/lfs/tmp".to_owned(),
+                bdpan_bin: "/bin/true".into(),
+                max_bdpan_procs: 1,
+                bdpan_timeout_secs: 300,
+                bdpan_min_throughput_bytes_per_sec: 102_400,
+            }),
+            webdav: None,
         },
         cache: CacheConfig { dir: std::env::temp_dir(), max_bytes: 0 },
         accounts: AccountsConfig { db, ..AccountsConfig::default() },

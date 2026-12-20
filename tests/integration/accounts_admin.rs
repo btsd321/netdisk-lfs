@@ -11,22 +11,21 @@
 //!   不付哈希成本；只有真的要登录的用例才建带真实哈希的账户。
 
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use axum::Router;
 use axum::body::Body;
 use axum::http::{HeaderMap, Method, Request, StatusCode, header};
-use base64::Engine;
-use base64::engine::general_purpose::STANDARD as BASE64;
 use http_body_util::BodyExt;
 use netdisk_lfs::{
-    AccountError, AccountsConfig, AppState, AuthConfig, CacheConfig, Config, FakeStore,
-    ObjectStore, Role, RuntimeEnv, ServerConfig, Sha256Writer, StorageConfig, UserConfig,
-    UserStatus, UserStore, hash_password, router,
+    AccountError, AccountsConfig, AppState, AuthConfig, BdpanConfig, CacheConfig, Config,
+    DEFAULT_CHUNK_SIZE_BYTES, FakeStore, ObjectStore, Role, RuntimeEnv, ServerConfig,
+    StorageBackend, StorageConfig, UserConfig, UserStatus, UserStore, hash_password, router,
 };
 use serde_json::{Value, json};
 use tower::ServiceExt;
+
+use crate::common::{TempDir, basic_header, sha256_hex};
 
 const TEST_HOST: &str = "lfs.test";
 /// 默认口令：21 个字符，满足 12 位下限；也是 [`shared_hash`] 缓存的那一条。
@@ -40,28 +39,6 @@ const FORM: &str = "application/x-www-form-urlencoded";
 /// 只用于「直接写库造行」的占位 PHC 串：不会被任何用例拿去校验。
 const DUMMY_HASH: &str = "$argon2id$v=19$m=19456,t=2,p=1$c2FsdHNhbHRzYWx0c2FsdA$AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
 
-/// 每个用例一个临时目录；Drop 时连同 SQLite 的 `-wal` / `-shm` 一起删除。
-struct Workspace {
-    path: PathBuf,
-}
-
-impl Workspace {
-    fn new() -> Self {
-        static SEQ: AtomicU32 = AtomicU32::new(0);
-        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir()
-            .join(format!("netdisk-lfs-accounts-admin-{}-{seq}", std::process::id()));
-        std::fs::create_dir(&path).expect("创建临时目录");
-        Self { path }
-    }
-}
-
-impl Drop for Workspace {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.path);
-    }
-}
-
 /// 测试应用：router + 与 router 共享的账户库句柄 + 账户库路径（用来直接造行）。
 struct TestApp {
     router: Router,
@@ -69,7 +46,7 @@ struct TestApp {
     store: Option<Arc<UserStore>>,
     db: PathBuf,
     /// 临时目录必须比账户库活得久。
-    _workspace: Workspace,
+    _workspace: TempDir,
 }
 
 impl TestApp {
@@ -80,8 +57,8 @@ impl TestApp {
 
     /// 在默认配置上做修改；`tweak` 在打开账户库之后、装配 router 之前执行。
     fn with(tweak: impl FnOnce(&mut Config)) -> Self {
-        let workspace = Workspace::new();
-        let db = workspace.path.join("accounts.db");
+        let workspace = TempDir::new("netdisk-lfs-accounts-admin");
+        let db = workspace.path().join("accounts.db");
         let store = Arc::new(UserStore::open(&db).expect("账户库应能打开"));
         let mut config = base_config(db.clone());
         tweak(&mut config);
@@ -93,8 +70,8 @@ impl TestApp {
     /// 没有接入账户库的实例：配置里有一个**管理员**用户，用来验证「认证与角色都通过、
     /// 但端点仍 503」。
     fn without_accounts() -> Self {
-        let workspace = Workspace::new();
-        let db = workspace.path.join("accounts.db");
+        let workspace = TempDir::new("netdisk-lfs-accounts-admin");
+        let db = workspace.path().join("accounts.db");
         let mut config = base_config(db.clone());
         add_config_user(&mut config, "cfgadmin", PASSWORD, Role::Admin);
         let backend: Arc<dyn ObjectStore> = Arc::new(FakeStore::new());
@@ -163,6 +140,7 @@ fn shared_hash(password: &str) -> String {
     hash_password(password).expect("哈希应成功")
 }
 
+/// 构造管理员测试用配置：存储段沿用 bdpan 占位配置，账户库指向给定路径。
 fn base_config(db: PathBuf) -> Config {
     Config {
         server: ServerConfig {
@@ -170,13 +148,18 @@ fn base_config(db: PathBuf) -> Config {
             public_base: String::new(),
         },
         storage: StorageConfig {
-            objects_root: "/apps/bdpan/lfs".to_owned(),
-            tmp_root: "/apps/bdpan/lfs/tmp".to_owned(),
-            bdpan_bin: "/bin/true".into(),
+            backend: StorageBackend::Bdpan,
             max_object_bytes: 0,
-            max_bdpan_procs: 1,
-            bdpan_timeout_secs: 300,
-            bdpan_min_throughput_bytes_per_sec: 102_400,
+            chunk_size_bytes: DEFAULT_CHUNK_SIZE_BYTES,
+            bdpan: Some(BdpanConfig {
+                objects_root: "/apps/bdpan/lfs".to_owned(),
+                tmp_root: "/apps/bdpan/lfs/tmp".to_owned(),
+                bdpan_bin: "/bin/true".into(),
+                max_bdpan_procs: 1,
+                bdpan_timeout_secs: 300,
+                bdpan_min_throughput_bytes_per_sec: 102_400,
+            }),
+            webdav: None,
         },
         cache: CacheConfig { dir: std::env::temp_dir(), max_bytes: 0 },
         accounts: AccountsConfig { db, ..AccountsConfig::default() },
@@ -186,21 +169,11 @@ fn base_config(db: PathBuf) -> Config {
     }
 }
 
-fn sha256_hex(input: &[u8]) -> String {
-    let mut writer = Sha256Writer::new();
-    writer.update(input);
-    writer.finish()
-}
-
 fn add_config_user(config: &mut Config, name: &str, password: &str, role: Role) {
     config.auth.users.insert(
         name.to_owned(),
         UserConfig { password_sha256: sha256_hex(password.as_bytes()), role },
     );
-}
-
-fn basic_header(username: &str, password: &str) -> String {
-    format!("Basic {}", BASE64.encode(format!("{username}:{password}")))
 }
 
 fn request(
