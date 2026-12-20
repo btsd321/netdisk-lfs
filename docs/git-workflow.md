@@ -325,7 +325,7 @@ merge: develop → main — <本次合并的摘要>
 | 提交 `config.toml`、`data/` | 含账号口令哈希与缓存/中转文件；只提交 `config.toml.example` |
 | 提交 `bdpan` 的 token、cookie 或 `whoami --json` 原始输出 | 授权凭据，不得入库 |
 | 提交签名证书、密钥、账号信息 | 安全 |
-| 提交 > 1 MiB 的测试夹具或真实对象数据 | 大对象由脚本生成，或用 `FakeStore`/`FakeBlobStore`/`FakeWebdav` 等测试替身替代 |
+| 提交 > 1 MiB 的测试夹具或真实对象数据 | 大对象由脚本生成，或用 `tests/common/fake/` 中的 `FakeStore`/`FakeBlobStore`/`FakeWebdav` 等测试替身替代 |
 | 提交信息用英文 | 本仓库一律中文 |
 | 提交带 AI 工具署名的 trailer | 只保留 `Signed-off-by` |
 

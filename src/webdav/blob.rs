@@ -267,11 +267,15 @@ mod tests {
 
     use super::{WebdavBlobStore, directory_prefixes, map_error};
     use crate::store::{BlobError, BlobStore, Overwrite};
-    use crate::test_support::TempDir;
     use crate::webdav::client::{RetryPolicy, WebdavClient, WebdavClientConfig, WebdavError};
 
     const USERNAME: &str = "lfs-user";
     const PASSWORD: &str = "correct horse battery staple:?";
+
+    /// 按给定前缀创建临时目录；`tempfile::TempDir` 在 Drop 时递归清理。
+    fn tempdir(prefix: &str) -> tempfile::TempDir {
+        tempfile::Builder::new().prefix(prefix).tempdir().expect("创建临时目录")
+    }
 
     #[derive(Clone)]
     struct Recorded {
@@ -455,6 +459,7 @@ mod tests {
         );
     }
 
+    /// PUT 返回 201 时应上传文件内容并只发一次请求。
     #[tokio::test]
     async fn given_put_created_when_put_file_then_ok_and_uploads_body() {
         let server = FakeServer::start(|recorded| {
@@ -466,8 +471,9 @@ mod tests {
         })
         .await;
         let store = store_for(&server);
-        let temp = TempDir::new("webdav-blob-put-ok");
-        let local = temp.write("upload.bin", "payload");
+        let temp = tempdir("webdav-blob-put-ok");
+        let local = temp.path().join("upload.bin");
+        std::fs::write(&local, "payload").expect("写入上传文件");
 
         store.put_file("/objects/x", &local).await.expect("PUT 201 应成功");
 
@@ -477,12 +483,14 @@ mod tests {
         assert_eq!(requests[0].body, b"payload".to_vec());
     }
 
+    /// PUT 返回 403 时应映射为带源错误的鉴权后端错误。
     #[tokio::test]
     async fn given_put_403_when_put_file_then_backend_with_source() {
         let server = FakeServer::start(|_| status_response(StatusCode::FORBIDDEN)).await;
         let store = store_for(&server);
-        let temp = TempDir::new("webdav-blob-put-403");
-        let local = temp.write("upload.bin", "payload");
+        let temp = tempdir("webdav-blob-put-403");
+        let local = temp.path().join("upload.bin");
+        std::fs::write(&local, "payload").expect("写入上传文件");
 
         let err = store.put_file("/objects/x", &local).await.expect_err("403 应报后端错误");
 
@@ -511,6 +519,7 @@ mod tests {
         assert!(server.requests().is_empty(), "本地源缺失不应发请求");
     }
 
+    /// 首次 GET 返回 200 时应完整写入目标文件且不带 Range。
     #[tokio::test]
     async fn given_get_200_when_get_file_then_writes_complete_dest() {
         let server = FakeServer::start(|recorded| {
@@ -522,7 +531,7 @@ mod tests {
         })
         .await;
         let store = store_for(&server);
-        let temp = TempDir::new("webdav-blob-get");
+        let temp = tempdir("webdav-blob-get");
         let dest = temp.path().join("object.bin");
 
         store.get_file("/objects/oid", &dest, 11).await.expect("GET 200 应成功");
@@ -533,6 +542,7 @@ mod tests {
         assert!(header(&requests[0], "range").is_none(), "首次下载不应带 Range");
     }
 
+    /// 目标已有前缀时 GET 应带 Range 从已有长度续传。
     #[tokio::test]
     async fn given_existing_prefix_when_get_file_then_resumes_from_dest_length() {
         let server = FakeServer::start(|recorded| {
@@ -547,7 +557,7 @@ mod tests {
         })
         .await;
         let store = store_for(&server);
-        let temp = TempDir::new("webdav-blob-resume");
+        let temp = tempdir("webdav-blob-resume");
         let dest = temp.path().join("object.bin");
         std::fs::write(&dest, b"hello").expect("写本地前缀");
 
@@ -556,6 +566,7 @@ mod tests {
         assert_eq!(std::fs::read(&dest).expect("读取下载结果"), b"hello world");
     }
 
+    /// 短 206 应判为中断并保留已有前缀。
     #[tokio::test]
     async fn given_short_206_when_get_file_then_interrupted_with_prefix_kept() {
         let server = FakeServer::start(|recorded| {
@@ -567,7 +578,7 @@ mod tests {
         })
         .await;
         let store = store_for(&server);
-        let temp = TempDir::new("webdav-blob-short-206");
+        let temp = tempdir("webdav-blob-short-206");
         let dest = temp.path().join("object.bin");
         std::fs::write(&dest, b"hello").expect("写本地前缀");
 
@@ -578,6 +589,7 @@ mod tests {
         assert_eq!(std::fs::read(&dest).expect("读取下载结果"), b"hello worl");
     }
 
+    /// 远端 200 正文短于期望大小时应报后端错误。
     #[tokio::test]
     async fn given_short_200_with_smaller_remote_size_when_get_file_then_backend_error() {
         let server = FakeServer::start(|recorded| {
@@ -589,7 +601,7 @@ mod tests {
         })
         .await;
         let store = store_for(&server);
-        let temp = TempDir::new("webdav-blob-short-200");
+        let temp = tempdir("webdav-blob-short-200");
         let dest = temp.path().join("object.bin");
 
         let err = store.get_file("/objects/oid", &dest, 11).await.expect_err("短 200 不能当成功");
@@ -599,6 +611,7 @@ mod tests {
         assert_eq!(std::fs::read(&dest).expect("读取下载结果"), b"hello");
     }
 
+    /// 200 正文超过期望大小时应报后端错误。
     #[tokio::test]
     async fn given_oversized_200_when_get_file_then_backend_error() {
         let server = FakeServer::start(|recorded| {
@@ -610,7 +623,7 @@ mod tests {
         })
         .await;
         let store = store_for(&server);
-        let temp = TempDir::new("webdav-blob-long-200");
+        let temp = tempdir("webdav-blob-long-200");
         let dest = temp.path().join("object.bin");
 
         let err =
@@ -619,6 +632,7 @@ mod tests {
         assert!(matches!(backend_source(&err), WebdavError::Unexpected { .. }), "实际错误：{err}");
     }
 
+    /// 206 的远端总大小与期望不符时应报后端错误。
     #[tokio::test]
     async fn given_206_remote_size_mismatch_when_get_file_then_backend_error() {
         let server = FakeServer::start(|recorded| {
@@ -630,7 +644,7 @@ mod tests {
         })
         .await;
         let store = store_for(&server);
-        let temp = TempDir::new("webdav-blob-206-remote-mismatch");
+        let temp = tempdir("webdav-blob-206-remote-mismatch");
         let dest = temp.path().join("object.bin");
         std::fs::write(&dest, b"hell").expect("写本地前缀");
 
@@ -640,6 +654,7 @@ mod tests {
         assert!(matches!(backend_source(&err), WebdavError::Unexpected { .. }), "实际错误：{err}");
     }
 
+    /// 416 且本地文件已完整时应视为下载成功。
     #[tokio::test]
     async fn given_dest_matches_expected_size_when_get_416_then_ok() {
         let server = FakeServer::start(|recorded| {
@@ -651,18 +666,19 @@ mod tests {
         })
         .await;
         let store = store_for(&server);
-        let temp = TempDir::new("webdav-blob-416-complete");
+        let temp = tempdir("webdav-blob-416-complete");
         let dest = temp.path().join("object.bin");
         std::fs::write(&dest, b"hello").expect("写完整本地文件");
 
         store.get_file("/objects/oid", &dest, 5).await.expect("416 且本地已完整应视为成功");
     }
 
+    /// 416 且本地文件不完整时应报错且不改动前缀。
     #[tokio::test]
     async fn given_dest_not_complete_when_get_416_then_backend_error_keeps_prefix() {
         let server = FakeServer::start(|_| range_not_satisfiable_response(Some("bytes */5"))).await;
         let store = store_for(&server);
-        let temp = TempDir::new("webdav-blob-416-short");
+        let temp = tempdir("webdav-blob-416-short");
         let dest = temp.path().join("object.bin");
         std::fs::write(&dest, b"hel").expect("写不完整本地文件");
 
@@ -673,11 +689,12 @@ mod tests {
         assert_eq!(std::fs::read(&dest).expect("读取本地前缀"), b"hel", "失败时不应改动本地前缀");
     }
 
+    /// 416 的远端总大小与期望不符时应报后端错误。
     #[tokio::test]
     async fn given_remote_size_differs_when_get_416_then_backend_error() {
         let server = FakeServer::start(|_| range_not_satisfiable_response(Some("bytes */6"))).await;
         let store = store_for(&server);
-        let temp = TempDir::new("webdav-blob-416-remote");
+        let temp = tempdir("webdav-blob-416-remote");
         let dest = temp.path().join("object.bin");
         std::fs::write(&dest, b"hello").expect("写完整本地文件");
 
@@ -686,11 +703,12 @@ mod tests {
         assert!(matches!(err, BlobError::Backend { .. }), "实际错误：{err}");
     }
 
+    /// 416 缺少远端总大小时应报后端错误。
     #[tokio::test]
     async fn given_416_without_remote_size_when_get_file_then_backend_error() {
         let server = FakeServer::start(|_| range_not_satisfiable_response(None)).await;
         let store = store_for(&server);
-        let temp = TempDir::new("webdav-blob-416-unknown");
+        let temp = tempdir("webdav-blob-416-unknown");
         let dest = temp.path().join("object.bin");
         std::fs::write(&dest, b"hello").expect("写完整本地文件");
 
@@ -700,11 +718,12 @@ mod tests {
         assert!(matches!(err, BlobError::Backend { .. }), "实际错误：{err}");
     }
 
+    /// GET 返回 404 时应映射为带路径的 `NotFound`。
     #[tokio::test]
     async fn given_get_404_when_get_file_then_not_found_with_path() {
         let server = FakeServer::start(|_| status_response(StatusCode::NOT_FOUND)).await;
         let store = store_for(&server);
-        let temp = TempDir::new("webdav-blob-get-404");
+        let temp = tempdir("webdav-blob-get-404");
         let dest = temp.path().join("object.bin");
 
         let err =

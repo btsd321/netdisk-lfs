@@ -33,6 +33,8 @@ tracing-subscriber = { version = "0.3.23", default-features = false, features = 
 tower = { version = "0.5.3", default-features = false, features = ["util"] }
 # `BodyExt::collect` 读取响应体，断言 JSON 错误体与 batch 响应。
 http-body-util = "0.1.5"
+# 单元测试与 `tests/common::TempDir` 共用临时目录实现；仅测试构建引入。
+tempfile = "3.27.0"
 
 [lints.rust]
 unsafe_code = "forbid"

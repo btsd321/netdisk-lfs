@@ -1290,7 +1290,7 @@ mod tests {
         BlobError, BlobFuture, BlobStore, ChunkSizeError, DEFAULT_CHUNK_SIZE_BYTES, ObjectStore,
         Oid, Overwrite, Sha256Writer, StoreError, hash_file,
     };
-    use crate::test_support::TempDir;
+    use tempfile::TempDir;
 
     /// 下一次 `move_file` 的冲突形态。
     #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -1457,6 +1457,11 @@ mod tests {
         }
     }
 
+    /// 按给定前缀创建临时目录；`tempfile::TempDir` 在 Drop 时递归清理。
+    fn tempdir(prefix: &str) -> TempDir {
+        tempfile::Builder::new().prefix(prefix).tempdir().expect("创建临时目录")
+    }
+
     /// 写一个内容寻址夹具并返回 `(oid, 路径)`。
     async fn fixture(dir: &TempDir, contents: &[u8]) -> (Oid, PathBuf) {
         fixture_named(dir, "source.bin", contents).await
@@ -1545,9 +1550,10 @@ mod tests {
         drop(fresh);
     }
 
+    /// move 冲突但目标已可见时 put 应幂等成功并清理中转文件。
     #[tokio::test]
     async fn given_move_conflict_with_object_visible_when_put_then_idempotent_and_tmp_removed() {
-        let dir = TempDir::new("netdisk-lfs-cas");
+        let dir = tempdir("netdisk-lfs-cas");
         let contents = b"conflict with winner".to_vec();
         let (oid, source) = fixture(&dir, &contents).await;
         let blob = MemoryBlob::default();
@@ -1565,9 +1571,10 @@ mod tests {
         );
     }
 
+    /// move 冲突且目标不存在时 put 应报后端错误并清理中转文件。
     #[tokio::test]
     async fn given_move_conflict_without_object_when_put_then_backend_error_and_tmp_removed() {
-        let dir = TempDir::new("netdisk-lfs-cas");
+        let dir = tempdir("netdisk-lfs-cas");
         let contents = b"conflict without winner".to_vec();
         let (oid, source) = fixture(&dir, &contents).await;
         let blob = MemoryBlob::default();
@@ -1581,9 +1588,10 @@ mod tests {
         assert_eq!(blob.file(&store.remote_tmp(&oid)), None, "失败后应清理中转文件");
     }
 
+    /// stat 后对象消失时 fetch 应报 `NotFound` 且不留目标文件。
     #[tokio::test]
     async fn given_object_vanishes_after_stat_when_fetch_then_not_found_and_dest_removed() {
-        let dir = TempDir::new("netdisk-lfs-cas");
+        let dir = tempdir("netdisk-lfs-cas");
         let contents = b"vanishing object".to_vec();
         let (oid, source) = fixture(&dir, &contents).await;
         let blob = MemoryBlob::default();
@@ -1621,10 +1629,11 @@ mod tests {
         assert_eq!(custom.chunk_size_bytes(), 4096);
     }
 
+    /// 对象大小跨过分片阈值时布局应从直接对象切换为 manifest。
     #[tokio::test]
     async fn given_sizes_around_threshold_when_put_then_layout_switches_at_threshold() {
         const CHUNK: u64 = 4096;
-        let dir = TempDir::new("netdisk-lfs-cas-threshold");
+        let dir = tempdir("netdisk-lfs-cas-threshold");
         let blob = MemoryBlob::default();
         let store = store_with_chunk_size(blob.clone(), CHUNK);
         let cases: [(&str, usize, bool); 4] = [
@@ -1659,10 +1668,11 @@ mod tests {
         }
     }
 
+    /// 超过阈值的大对象应上传分片与清单并完整回读。
     #[tokio::test]
     async fn given_multichunk_object_when_put_then_manifest_and_fetch_roundtrip() {
         const CHUNK: usize = 4096;
-        let dir = TempDir::new("netdisk-lfs-cas-multichunk");
+        let dir = tempdir("netdisk-lfs-cas-multichunk");
         let blob = MemoryBlob::default();
         let store = store_with_chunk_size(blob.clone(), CHUNK as u64);
         let data = patterned(CHUNK * 3 + 100, 11);
@@ -1698,10 +1708,11 @@ mod tests {
         assert_eq!(tokio::fs::read(&dest).await.expect("读取下载结果"), data);
     }
 
+    /// 重复内容的分片应只上传一次物理分片。
     #[tokio::test]
     async fn given_repeated_chunk_content_when_put_then_physical_chunk_uploaded_once() {
         const CHUNK: usize = 4096;
-        let dir = TempDir::new("netdisk-lfs-cas-reuse");
+        let dir = tempdir("netdisk-lfs-cas-reuse");
         let blob = MemoryBlob::default();
         let store = store_with_chunk_size(blob.clone(), CHUNK as u64);
         let repeated = patterned(CHUNK, 21);
@@ -1726,10 +1737,11 @@ mod tests {
         assert_eq!(chunks[0]["oid"], repeated_oid.as_str());
     }
 
+    /// 已由其它对象上传的分片应复用，只补缺失分片。
     #[tokio::test]
     async fn given_shared_chunk_from_other_object_when_put_then_only_missing_chunks_uploaded() {
         const CHUNK: usize = 4096;
-        let dir = TempDir::new("netdisk-lfs-cas-partial");
+        let dir = tempdir("netdisk-lfs-cas-partial");
         let blob = MemoryBlob::default();
         let store = store_with_chunk_size(blob.clone(), CHUNK as u64);
         let first = patterned(CHUNK, 31);
@@ -1765,10 +1777,11 @@ mod tests {
         assert_eq!(tokio::fs::read(&first_dest).await.expect("读取下载结果"), first_data);
     }
 
+    /// 清单已存在时重复 put 应幂等且不重新上传分片。
     #[tokio::test]
     async fn given_manifest_exists_when_put_again_then_idempotent_without_reupload() {
         const CHUNK: usize = 4096;
-        let dir = TempDir::new("netdisk-lfs-cas-idempotent-chunked");
+        let dir = tempdir("netdisk-lfs-cas-idempotent-chunked");
         let blob = MemoryBlob::default();
         let store = store_with_chunk_size(blob.clone(), CHUNK as u64);
         let data = patterned(CHUNK * 2 + 10, 101);
@@ -1790,10 +1803,11 @@ mod tests {
         );
     }
 
+    /// 清单被删除后 exists/fetch 应回退到直接对象或报不存在。
     #[tokio::test]
     async fn given_manifest_removed_when_exists_and_fetch_then_direct_fallback_or_not_found() {
         const CHUNK: usize = 4096;
-        let dir = TempDir::new("netdisk-lfs-cas-missing-manifest");
+        let dir = tempdir("netdisk-lfs-cas-missing-manifest");
         let blob = MemoryBlob::default();
         let store = store_with_chunk_size(blob.clone(), CHUNK as u64);
         let data = patterned(CHUNK * 2, 41);
@@ -1821,10 +1835,11 @@ mod tests {
         assert_eq!(tokio::fs::read(&dest).await.expect("读取下载结果"), data);
     }
 
+    /// 清单损坏且无直接对象时 exists/fetch 应报错。
     #[tokio::test]
     async fn given_corrupt_manifest_without_direct_object_when_exists_or_fetch_then_error() {
         const CHUNK: usize = 4096;
-        let dir = TempDir::new("netdisk-lfs-cas-corrupt-manifest");
+        let dir = tempdir("netdisk-lfs-cas-corrupt-manifest");
         let blob = MemoryBlob::default();
         let store = store_with_chunk_size(blob.clone(), CHUNK as u64);
         let data = patterned(CHUNK * 2 + 5, 51);
@@ -1840,10 +1855,11 @@ mod tests {
         assert!(!dest.exists());
     }
 
+    /// 分片缺失时 fetch 应报非 `NotFound` 错误并删除目标文件。
     #[tokio::test]
     async fn given_chunk_missing_when_fetch_then_error_not_not_found_and_dest_removed() {
         const CHUNK: usize = 4096;
-        let dir = TempDir::new("netdisk-lfs-cas-missing-chunk");
+        let dir = tempdir("netdisk-lfs-cas-missing-chunk");
         let blob = MemoryBlob::default();
         let store = store_with_chunk_size(blob.clone(), CHUNK as u64);
         let data = patterned(CHUNK * 2 + 7, 61);
@@ -1862,10 +1878,11 @@ mod tests {
         assert!(!dest.exists());
     }
 
+    /// 分片损坏时 fetch 应报哈希不符并删除目标文件。
     #[tokio::test]
     async fn given_corrupt_chunk_when_fetch_then_hash_mismatch_and_dest_removed() {
         const CHUNK: usize = 4096;
-        let dir = TempDir::new("netdisk-lfs-cas-corrupt-chunk");
+        let dir = tempdir("netdisk-lfs-cas-corrupt-chunk");
         let blob = MemoryBlob::default();
         let store = store_with_chunk_size(blob.clone(), CHUNK as u64);
         let data = patterned(CHUNK * 2 + 9, 71);
@@ -1892,11 +1909,12 @@ mod tests {
         assert!(!dest.exists());
     }
 
+    /// 分片路径的脏来源应被哈希校验拒绝且不提交清单。
     #[tokio::test]
     async fn given_dirty_source_larger_than_threshold_when_put_then_hash_mismatch_and_no_manifest()
     {
         const CHUNK: usize = 4096;
-        let dir = TempDir::new("netdisk-lfs-cas-dirty-chunked");
+        let dir = tempdir("netdisk-lfs-cas-dirty-chunked");
         let blob = MemoryBlob::default();
         let store = store_with_chunk_size(blob.clone(), CHUNK as u64);
         let (expected_oid, _) =
@@ -1913,10 +1931,11 @@ mod tests {
         assert_eq!(store.exists(&expected_oid).await.expect("探测"), None);
     }
 
+    /// 上传期间来源被改写时应在提交清单前失败。
     #[tokio::test]
     async fn given_source_rewritten_during_chunk_upload_when_put_then_fails_before_manifest() {
         const CHUNK: usize = 4096;
-        let dir = TempDir::new("netdisk-lfs-cas-toctou");
+        let dir = tempdir("netdisk-lfs-cas-toctou");
         let blob = MemoryBlob::default();
         let store = store_with_chunk_size(blob.clone(), CHUNK as u64);
         let first = patterned(CHUNK, 121);
@@ -1969,10 +1988,11 @@ mod tests {
         assert!(!path.exists(), "守卫 Drop 应删除临时文件");
     }
 
+    /// 分片拼接结果与 oid 不符时 fetch 应报哈希不符。
     #[tokio::test]
     async fn given_concatenated_chunks_not_matching_oid_when_fetch_then_hash_mismatch() {
         const CHUNK: usize = 4096;
-        let dir = TempDir::new("netdisk-lfs-cas-object-hash");
+        let dir = tempdir("netdisk-lfs-cas-object-hash");
         let blob = MemoryBlob::default();
         let store = store_with_chunk_size(blob.clone(), CHUNK as u64);
         let first = patterned(CHUNK, 81);
@@ -2009,11 +2029,12 @@ mod tests {
         assert!(!dest.exists());
     }
 
+    /// 直接对象与清单并存时以直接对象为准，delete 应同时清理两者。
     #[tokio::test]
     async fn given_direct_object_and_manifest_coexist_when_fetch_then_direct_wins_and_delete_removes_both()
      {
         const CHUNK: usize = 4096;
-        let dir = TempDir::new("netdisk-lfs-cas-coexist");
+        let dir = tempdir("netdisk-lfs-cas-coexist");
         let blob = MemoryBlob::default();
         let store = store_with_chunk_size(blob.clone(), CHUNK as u64);
         let data = patterned(CHUNK * 2 + 33, 91);

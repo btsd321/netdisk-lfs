@@ -79,7 +79,6 @@ impl fmt::Debug for Sha256Writer {
 #[cfg(test)]
 mod tests {
     use super::{HASH_BUFFER_BYTES, Sha256Writer, hash_file};
-    use crate::test_support::TempDir;
 
     use sha2::{Digest, Sha256};
 
@@ -87,6 +86,11 @@ mod tests {
     const EMPTY_SHA256: &str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
     /// `"abc"` 的 sha256（NIST 测试向量）。
     const ABC_SHA256: &str = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+
+    /// 按给定前缀创建临时目录；`tempfile::TempDir` 在 Drop 时递归清理。
+    fn tempdir(prefix: &str) -> tempfile::TempDir {
+        tempfile::Builder::new().prefix(prefix).tempdir().expect("创建临时目录")
+    }
 
     /// 造一段可复现的伪随机字节：单纯递增会让哈希器遇到重复块时也可能凑巧通过，
     /// 这里用线性同余生成，确保内容无规律。
@@ -100,19 +104,22 @@ mod tests {
             .collect()
     }
 
+    /// 空文件应哈希为 NIST 的空串摘要。
     #[tokio::test]
     async fn given_empty_file_when_hash_then_matches_known_digest() {
-        let dir = TempDir::new("netdisk-lfs-hash-empty");
-        let path = dir.write("empty", "");
+        let dir = tempdir("netdisk-lfs-hash-empty");
+        let path = dir.path().join("empty");
+        std::fs::write(&path, "").expect("写入空文件");
 
         let digest = hash_file(&path).await.expect("哈希空文件");
 
         assert_eq!(digest, EMPTY_SHA256);
     }
 
+    /// 跨多个缓冲区的大文件应得到与一次性摘要一致的结果。
     #[tokio::test]
     async fn given_file_larger_than_buffer_when_hash_then_equals_single_pass_digest() {
-        let dir = TempDir::new("netdisk-lfs-hash-large");
+        let dir = tempdir("netdisk-lfs-hash-large");
         // 故意跨过缓冲边界且不是整数倍，覆盖「最后一次不满缓冲」的分支。
         let data = patterned_bytes(HASH_BUFFER_BYTES * 2 + 1234);
         let path = dir.path().join("large");
@@ -125,9 +132,10 @@ mod tests {
         assert_ne!(digest, EMPTY_SHA256);
     }
 
+    /// 缺失文件应返回 `NotFound`。
     #[tokio::test]
     async fn given_missing_file_when_hash_then_io_error() {
-        let dir = TempDir::new("netdisk-lfs-hash-missing");
+        let dir = tempdir("netdisk-lfs-hash-missing");
 
         let err = hash_file(&dir.path().join("nope")).await.expect_err("缺失文件应报错");
 

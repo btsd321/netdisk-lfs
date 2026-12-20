@@ -198,10 +198,11 @@ tokio 的规则只有一条：**在 async 函数里不许做阻塞操作**，否
 
 ## 10. 测试
 
-- 单元测试写在同文件 `#[cfg(test)] mod tests`，只测本模块；
+- 单元测试写在同文件 `#[cfg(test)] mod tests`，只测本模块；临时目录直接用 dev-dependency
+  `tempfile`，不依赖 `tests/common`；
 - 跨模块/存储契约与配置测试放 `tests/unit/`，HTTP/路由端到端测试放 `tests/integration/`，真实后端验收放 `tests/live/`（`#[ignore]` + 环境变量门禁）；共享 helper 与 fake 在 `tests/common/`，目录约定见 `tests/README.md`；
 - 异步测试用 `#[tokio::test]`；
-- **任何测试都不许访问真实网盘/OpenList**：`bdpan` 用 shell 脚本桩（`tests/common/fixtures/bdpan`），后端用 `FakeBlobStore`、`FakeWebdav` 或 `FakeStore` 替代；
+- **任何测试都不许访问真实网盘/OpenList**：`bdpan` 用 shell 脚本桩（`tests/common/fixtures/bdpan`），后端用 `tests/common/fake/` 下的 `FakeStore`、`FakeBlobStore`、`FakeWebdav` 或 `FakeBdpan` 替代；
 - 测试命名 `given_<前提>_when_<动作>_then_<结果>`；
 - 失败路径必须有测试：哈希不符、超限、对象不存在、`bdpan` 超时。
 
@@ -216,6 +217,7 @@ tokio 的规则只有一条：**在 async 函数里不许做阻塞操作**，否
 ## 12. 依赖与 unsafe
 
 - 新依赖必须在 `.agents/decisions/` 记一条：为什么需要、有没有更小的替代。`dashmap`、`lru` 这种自己写容易出并发 bug 的，直接用库。
+- 仅测试使用的依赖放 `[dev-dependencies]`，不进入发布库；同样在 `.agents/decisions/` 记录理由。
 - `default-features = false`，只开需要的 feature。
 - `cargo deny` 管许可证与重复版本；`Cargo.lock` 入库（二进制项目）。
 - `unsafe` 一律 forbid。确有需要时：单独 ADR + `# Safety` 文档 + 最小化作用域。

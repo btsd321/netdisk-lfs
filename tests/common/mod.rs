@@ -4,9 +4,7 @@
 //! `#[path = "../common/mod.rs"] pub mod common;` 引入。这里只放跨模块复用的
 //! helper；具体测试替身见 [`fake`]，可复用的存储契约用例见 [`contract`]。
 
-use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU32, Ordering};
 
 use axum::body::Body;
 use axum::http::header;
@@ -18,36 +16,24 @@ use netdisk_lfs::{Oid, Sha256Writer, hash_file};
 pub mod contract;
 pub mod fake;
 
-/// 进程内临时目录序号：与 PID 一起保证并发构造的目录互不碰撞。
-static TEMP_SEQ: AtomicU32 = AtomicU32::new(0);
-
-/// 临时目录 guard：在系统临时目录下独占创建一个唯一子目录，Drop 时递归清理。
+/// 临时目录 guard：对 [`tempfile::TempDir`] 的薄封装，按前缀创建并在 Drop 时递归清理。
 ///
-/// `tests/**` 下的集成测试共用这一份实现，避免各文件各写一个 `TempDir` / `Workspace`。路径包含
-/// 前缀、PID 与进程内序号；若撞上上次 SIGKILL 留下的同名目录，会换下一个序号
-/// 重试，而不是静默复用脏目录。
+/// `tests/**` 下的测试共用这一份实现，避免各文件各写一个 `TempDir` / `Workspace`。
+/// 临时目录的独占创建、随机后缀与清理由 `tempfile` 负责。
 pub struct TempDir {
-    path: PathBuf,
+    inner: tempfile::TempDir,
 }
 
 impl TempDir {
-    /// 创建一个唯一临时目录。
+    /// 创建带指定前缀的临时目录；前缀用于在临时目录中识别用例来源。
     pub fn new(prefix: &str) -> Self {
-        let pid = std::process::id();
-        let mut seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        loop {
-            let path = std::env::temp_dir().join(format!("{prefix}-{pid}-{seq}"));
-            match std::fs::create_dir(&path) {
-                Ok(()) => return Self { path },
-                Err(err) if err.kind() == ErrorKind::AlreadyExists => seq += 1,
-                Err(err) => panic!("创建临时目录 {} 失败：{err}", path.display()),
-            }
-        }
+        let inner = tempfile::Builder::new().prefix(prefix).tempdir().expect("创建临时目录");
+        Self { inner }
     }
 
     /// 目录路径。
     pub fn path(&self) -> &Path {
-        &self.path
+        self.inner.path()
     }
 
     /// 在目录内写一个文本文件并返回路径；嵌套路径按需创建父目录。
@@ -57,7 +43,7 @@ impl TempDir {
 
     /// 在目录内写一个字节文件并返回路径；嵌套路径按需创建父目录。
     pub fn write_bytes(&self, name: &str, contents: &[u8]) -> PathBuf {
-        let file = self.path.join(name);
+        let file = self.path().join(name);
         if let Some(parent) = file.parent()
             && !parent.as_os_str().is_empty()
         {
@@ -68,21 +54,9 @@ impl TempDir {
     }
 }
 
-impl Drop for TempDir {
-    /// 递归删除临时目录；目录已不存在时静默跳过，其它清理错误只打印告警。
-    fn drop(&mut self) {
-        if let Err(err) = std::fs::remove_dir_all(&self.path) {
-            // 临时目录可能已经被用例自己删掉；只有其它错误才值得告警。
-            if err.kind() != ErrorKind::NotFound {
-                eprintln!("清理临时目录 {} 失败：{err}", self.path.display());
-            }
-        }
-    }
-}
-
 /// 写一个本地夹具文件并返回 `(oid, 路径)`；内容寻址要求 oid 就是内容哈希。
 ///
-/// `dir` 可以是 [`TempDir::path`]，也可以是 `FakeStore::root` 等已有目录；`name`
+/// `dir` 可以是 [`TempDir::path`]，也可以是 `fake::store::FakeStore::root` 等已有目录；`name`
 /// 支持嵌套相对路径，父目录按需创建。
 pub async fn fixture(dir: &Path, name: &str, contents: &[u8]) -> (Oid, PathBuf) {
     let path = dir.join(name);

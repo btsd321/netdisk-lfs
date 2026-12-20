@@ -94,11 +94,12 @@ mod tests {
     use super::{CONTENT_TYPE, render};
     use crate::cache::Cache;
     use crate::config::CacheConfig;
-    use crate::test_support::TempDir;
 
+    /// 空缓存的指标应包含六类指标且值均为零。
     #[tokio::test]
     async fn given_empty_cache_when_render_then_all_six_metrics_with_zero_values() {
-        let workspace = TempDir::new("netdisk-lfs-metrics");
+        let workspace =
+            tempfile::Builder::new().prefix("netdisk-lfs-metrics").tempdir().expect("创建临时目录");
         let config = CacheConfig { dir: workspace.path().join("cache"), max_bytes: 4096 };
         let cache = Cache::open(&config).await;
 

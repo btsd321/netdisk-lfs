@@ -14,6 +14,7 @@ mod cas_contract;
 mod config;
 mod config_example;
 mod fake_blob;
+mod fake_store;
 mod fake_webdav;
 mod resume;
 mod store_contract;

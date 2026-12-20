@@ -7,12 +7,13 @@
 ```text
 tests/
   common/                    共享 helper 与 fake（本身不是 test target）
-    mod.rs                   TempDir、fixture、sha256_hex、Basic/request/header helper
+    mod.rs                   TempDir（tempfile 薄封装）、fixture、sha256_hex、HTTP helper
     contract.rs              可复用的 ObjectStore 契约套件
     fake/
       mod.rs
       bdpan.rs               bdpan 桩脚本封装（路径、环境变量、调用日志）
       blob.rs                FakeBlobStore：内存 BlobStore + 故障注入
+      store.rs               FakeStore：本地目录模拟内容寻址 ObjectStore
       webdav.rs              FakeWebdav：127.0.0.1:0 的 axum 假 WebDAV 服务
     fixtures/
       bdpan                  bdpan CLI 的 shell 桩脚本（可执行）
@@ -27,6 +28,7 @@ tests/
     config_example.rs        config.toml.example 可被真实解析器加载
     config.rs                WebdavConfig 到 WebdavClientConfig 的映射与 Debug 脱敏
     fake_blob.rs             FakeBlobStore 故障注入冒烟
+    fake_store.rs            FakeStore 本地内容寻址、哈希校验与配额测试
     fake_webdav.rs           FakeWebdav 方法/Range/鉴权/故障冒烟
     webdav_client.rs         WebDAV 客户端本地回环 HTTP 测试（22 个用例）
   integration/
@@ -42,7 +44,8 @@ tests/
 - Cargo 会自动把 `tests/<name>/main.rs` 发现为一个集成测试 target（此处为 `unit`、
   `integration`、`live`）；新增测试文件放在对应目录后，必须在 `main.rs` 里加
   `mod <file>;`，否则不会被编译。`tests/common/` 没有 `main.rs`，不会成为 target。
-- **不需要修改 `Cargo.toml`** 来声明这些目录测试。
+- **不需要修改 `Cargo.toml`** 来声明这些目录测试；测试专用依赖（如 `tempfile`、`tower`）
+  仍写在 `[dev-dependencies]`。
 - 每个测试 crate 的 `main.rs` 都用
   `#[path = "../common/mod.rs"] pub mod common;` 引入共享模块。写成 `pub mod` 是为了让
   `common` 里的公开项在测试 crate 里可达，避免 `unreachable_pub` / `dead_code` 告警；
@@ -50,6 +53,9 @@ tests/
   `missing_docs`，且禁止散落 `#[allow]`）。
 - `tests/common/` 的模块被每个 test crate 各编译一份，不要在 `common` 里放测试函数；
   可复用用例放在 `contract.rs`，由 `unit` 里的 `#[tokio::test]` 包装调用。
+- `src/**` 的 inline 单测直接使用 dev-dependency `tempfile`（`tempfile::TempDir` /
+  `tempfile::Builder`），不引用 `tests/common`：库的 `#[cfg(test)]` 模块与测试 crate
+  是两次独立编译。
 - 不再新增顶层 `tests/*.rs` 集成测试（每个文件都会变成独立 test crate，重复编译且
   无法共享 helper）；优先放进 `unit/` 或 `integration/`。
 - `tests/` 根目录不再有独立 `.rs` 测试文件：原 `tests/webdav_client.rs` 的 22 个 WebDAV
@@ -57,9 +63,9 @@ tests/
 
 ## 共享 helper（`tests/common/mod.rs`）
 
-- `TempDir::new(prefix)`：进程内唯一的临时目录 guard（前缀 + PID + 序号，独占创建，
-  撞名自动换号，Drop 递归清理）。`tests/**` 下的测试共用这一份，不要再各写 `TempDir` /
-  `Workspace`。`write` / `write_bytes` 写文件并按需创建父目录。
+- `TempDir::new(prefix)`：对 `tempfile::TempDir` 的薄封装（前缀 + `tempfile` 生成的
+  唯一后缀，Drop 自动递归清理）。`tests/**` 下的测试共用这一份，不要再各写 `TempDir` /
+  `Workspace`。`path()` 返回目录路径；`write` / `write_bytes` 写文件并按需创建父目录。
 - `fixture(dir, name, contents).await`：写本地文件并计算内容 sha256，返回 `(Oid, 路径)`；
   `name` 支持嵌套相对路径。
 - `sha256_hex`、`basic_header(username, password)`、`request` / `request_with_body`、
@@ -94,6 +100,18 @@ tests/
   返回后端错误；`TruncateOnRead` / `CorruptOnRead` 仍返回成功，用来验证上层哈希校验；
   `Slow` 延迟后正常执行。注入到不适用的操作上会返回带说明的后端错误，而不是静默吞掉。
 - 被 `CasStore` 契约测试（`unit/cas_contract.rs`）复用。
+
+### `FakeStore`（`fake/store.rs`）
+
+- 用本地真实文件模拟内容寻址的 `ObjectStore`：对象路径复用
+  `netdisk_lfs::store::object_path`，`put` 先校验来源哈希再落最终路径，`fetch` 后再校验；
+  只在临时目录内工作，不访问网盘。
+- `FakeStore::new()` 在系统临时目录创建独占根目录，Drop 时递归清理；`with_root(root)`
+  共享调用方提供的根目录且不负责创建/清理。`root()` 返回根目录，`with_quota_total(total)`
+  调整配额总量（默认 1 TiB），`inject_next_fetch_corruption()` 让下一次 `fetch` 写出坏内容。
+- 被 `unit/store_contract.rs`、`unit/cache_behavior.rs` 与 HTTP 集成测试复用；自身用例在
+  `unit/fake_store.rs`（本地内容寻址、哈希校验、配额统计与共享根目录）。
+- 不在 `netdisk_lfs` crate 根导出；测试从 `crate::common::fake::store::FakeStore` 导入。
 
 ### `FakeWebdav`（`fake/webdav.rs`）
 
@@ -143,7 +161,7 @@ tests/
 `tests/common/contract.rs` 提供只依赖公开 `ObjectStore` API 的用例：
 `roundtrip`、`idempotent_put`、`missing_exists_none`、`missing_fetch_not_found`、
 `dirty_put_rejected`、`delete_missing_idempotent`、`quota_used_matches_objects`、
-`quota_unimplemented`。`unit/store_contract.rs`（`FakeStore`）调用整组共享用例；
+`quota_unimplemented`。`unit/store_contract.rs`（`common::fake::store::FakeStore`）调用整组共享用例；
 `unit/cas_contract.rs`（`CasStore<FakeBlobStore>`）复用除脏文件外的用例，脏文件
 用例直接调用 `put`、先断言后端调用记录为空再探测 `exists`。其它 `ObjectStore` 实现
 也可以直接包装调用，后端特有断言（原始落点、调用次数）留在各自的测试包装里。
