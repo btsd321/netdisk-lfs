@@ -608,7 +608,6 @@ mod tests {
     use crate::config::env::EnvSource;
     use crate::config::error::ConfigError;
     use crate::config::model::{RegistrationPolicy, Role, StorageBackend};
-    use crate::test_support::TempDir;
 
     use std::net::SocketAddr;
     use std::path::{Path, PathBuf};
@@ -700,8 +699,10 @@ db = "/var/lib/netdisk-lfs/accounts.db"
 
     /// 在临时目录写入配置并调用真实解析器；`env_pairs` 显式注入环境变量快照。
     fn load(contents: &str, env_pairs: &[(&str, &str)]) -> Result<Config, ConfigError> {
-        let dir = TempDir::new("netdisk-lfs-config");
-        let path = dir.write("config.toml", contents);
+        let dir =
+            tempfile::Builder::new().prefix("netdisk-lfs-config").tempdir().expect("创建临时目录");
+        let path = dir.path().join("config.toml");
+        std::fs::write(&path, contents).expect("写入配置");
         Config::load_with(&path, &EnvSource::from_pairs(env_pairs))
     }
 

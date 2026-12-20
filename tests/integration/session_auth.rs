@@ -17,13 +17,14 @@ use axum::http::{HeaderMap, Method, Request, StatusCode};
 use http_body_util::BodyExt;
 use netdisk_lfs::{
     AccountsConfig, AppState, AuthConfig, BdpanConfig, CacheConfig, Config,
-    DEFAULT_CHUNK_SIZE_BYTES, FakeStore, ObjectStore, Role, RuntimeEnv, SESSION_COOKIE_NAME,
-    ServerConfig, SessionId, StorageBackend, StorageConfig, UserConfig, UserStatus, UserStore,
-    hash_password, router,
+    DEFAULT_CHUNK_SIZE_BYTES, ObjectStore, Role, RuntimeEnv, SESSION_COOKIE_NAME, ServerConfig,
+    SessionId, StorageBackend, StorageConfig, UserConfig, UserStatus, UserStore, hash_password,
+    router,
 };
 use serde_json::{Value, json};
 use tower::ServiceExt;
 
+use crate::common::fake::store::FakeStore;
 use crate::common::{TempDir, basic_header, sha256_hex};
 
 const TEST_HOST: &str = "lfs.test";

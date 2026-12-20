@@ -106,18 +106,25 @@ fn read_dotenv(path: &Path) -> Result<Vec<(String, String)>, ConfigError> {
 mod tests {
     use super::{EnvSource, NETDISK_LFS_DATA_DIR, merge_env};
     use crate::config::error::ConfigError;
-    use crate::test_support::TempDir;
 
     use std::collections::HashMap;
 
+    /// 按给定前缀创建临时目录；`tempfile::TempDir` 在 Drop 时递归清理。
+    fn tempdir(prefix: &str) -> tempfile::TempDir {
+        tempfile::Builder::new().prefix(prefix).tempdir().expect("创建临时目录")
+    }
+
+    /// 带注释与引号的 `.env` 值应被加载并去掉包裹引号。
     #[test]
     fn given_dotenv_with_comments_and_quotes_when_load_then_values_are_trimmed() {
         // 用测试专用键名，避免断言受宿主进程环境（如 CI 导出的同名变量）影响。
-        let dir = TempDir::new("netdisk-lfs-dotenv");
-        let path = dir.write(
-            ".env",
+        let dir = tempdir("netdisk-lfs-dotenv");
+        let path = dir.path().join(".env");
+        std::fs::write(
+            &path,
             "# 本机数据目录\nNETDISK_LFS_TEST_TRIM_A=\"/tmp/netdisk-lfs-data\"\nNETDISK_LFS_TEST_TRIM_B=dev\n",
-        );
+        )
+        .expect("写入 .env");
 
         let env = EnvSource::load(&path).expect("加载 .env");
 
@@ -125,19 +132,22 @@ mod tests {
         assert_eq!(env.get("NETDISK_LFS_TEST_TRIM_B"), Some("dev"));
     }
 
+    /// 缺失 `.env` 时加载应成功且不提供任何值。
     #[test]
     fn given_missing_dotenv_when_load_then_succeeds_without_values() {
-        let dir = TempDir::new("netdisk-lfs-dotenv-missing");
+        let dir = tempdir("netdisk-lfs-dotenv-missing");
         let env = EnvSource::load(&dir.path().join(".env")).expect("缺失 .env 不报错");
 
         assert_eq!(env.get("NETDISK_LFS_TEST_NEVER_SET"), None);
     }
 
+    /// 进程环境中的同名键应优先于 `.env`。
     #[test]
     fn given_same_key_in_process_and_dotenv_when_load_then_process_wins() {
         // PATH 一定存在于进程环境；用同名键验证优先级，不修改任何全局状态。
-        let dir = TempDir::new("netdisk-lfs-dotenv-precedence");
-        let path = dir.write(".env", "PATH=/dotenv/should/not/win\n");
+        let dir = tempdir("netdisk-lfs-dotenv-precedence");
+        let path = dir.path().join(".env");
+        std::fs::write(&path, "PATH=/dotenv/should/not/win\n").expect("写入 .env");
         let expected = std::env::var("PATH").expect("进程环境存在 PATH");
 
         let env = EnvSource::load(&path).expect("加载 .env");
@@ -145,20 +155,27 @@ mod tests {
         assert_eq!(env.get("PATH"), Some(expected.as_str()));
     }
 
+    /// 非法 `.env` 行应报错并指向该文件路径。
     #[test]
     fn given_malformed_dotenv_line_when_load_then_reports_path() {
-        let dir = TempDir::new("netdisk-lfs-dotenv-malformed");
-        let path = dir.write(".env", "THIS LINE IS NOT A PAIR\n");
+        let dir = tempdir("netdisk-lfs-dotenv-malformed");
+        let path = dir.path().join(".env");
+        std::fs::write(&path, "THIS LINE IS NOT A PAIR\n").expect("写入 .env");
 
         let err = EnvSource::load(&path).expect_err("非法行应报错");
 
-        assert!(matches!(err, ConfigError::Dotenv { .. }), "实际错误：{err}");
+        assert!(
+            matches!(&err, ConfigError::Dotenv { path: error_path, .. } if error_path == &path),
+            "实际错误：{err}"
+        );
     }
 
+    /// 只存在于父目录的 `.env` 不应被子路径加载继承。
     #[test]
     fn given_dotenv_in_parent_only_when_load_child_path_then_not_inherited() {
-        let dir = TempDir::new("netdisk-lfs-dotenv-parent");
-        dir.write(".env", "NETDISK_LFS_TEST_PARENT_ONLY=should-not-leak\n");
+        let dir = tempdir("netdisk-lfs-dotenv-parent");
+        std::fs::write(dir.path().join(".env"), "NETDISK_LFS_TEST_PARENT_ONLY=should-not-leak\n")
+            .expect("写入 .env");
         let child_dir = dir.path().join("child");
         std::fs::create_dir_all(&child_dir).expect("创建子目录");
 

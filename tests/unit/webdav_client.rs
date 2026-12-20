@@ -5,7 +5,6 @@
 //! `Destination` 与 412、MKCOL/DELETE、鉴权头、路径百分号编码以及重试开关。
 
 use std::net::SocketAddr;
-use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -25,37 +24,10 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::task::JoinHandle;
 
+use crate::common::TempDir;
+
 const USERNAME: &str = "lfs-user";
 const PASSWORD: &str = "correct horse battery staple:?";
-
-/// 防止同进程并发构造的临时目录互相碰撞。
-static TEMP_SEQ: AtomicU32 = AtomicU32::new(0);
-
-struct TempDir {
-    path: PathBuf,
-}
-
-impl TempDir {
-    fn new(prefix: &str) -> Self {
-        let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir()
-            .join(format!("netdisk-lfs-webdav-{prefix}-{}-{seq}", std::process::id()));
-        std::fs::create_dir_all(&path).expect("创建临时目录");
-        Self { path }
-    }
-
-    fn path(&self) -> &Path {
-        &self.path
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        if let Err(err) = std::fs::remove_dir_all(&self.path) {
-            eprintln!("清理临时目录 {} 失败：{err}", self.path.display());
-        }
-    }
-}
 
 #[derive(Clone)]
 struct Recorded {

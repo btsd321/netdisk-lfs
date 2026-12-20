@@ -2,7 +2,7 @@
 //!
 //! 二进制入口 `main.rs` 只保留启动编排（读 `.env`、建 runtime、装日志、跑服务），
 //! 其余能力都在本库里。拆出 lib target 是为了让 `tests/` 下的集成测试能直接使用
-//! `Oid`、`ObjectStore`、`FakeStore` 这些类型——二进制 crate 无法被外部测试引入。
+//! `Oid`、`ObjectStore` 这些类型——二进制 crate 无法被外部测试引入。
 //!
 //! 对外契约从 crate 根导出，模块路径不作为对外 API 的一部分。
 
@@ -14,9 +14,6 @@ pub mod http;
 pub mod logging;
 pub mod store;
 pub mod webdav;
-
-#[cfg(test)]
-mod test_support;
 
 pub use accounts::{
     AccountError, MAX_PASSWORD_CHARS, StatusCounts, User, UserStatus, UserStore, hash_password,
@@ -38,8 +35,8 @@ pub use http::{
 pub use logging::init as init_logging;
 pub use store::{
     BlobError, BlobFuture, BlobStore, CasStore, ChunkSizeError, DEFAULT_CHUNK_SIZE_BYTES,
-    FakeStore, ObjectMeta, ObjectStore, Oid, OidError, Overwrite, Quota, Sha256Writer, StoreError,
-    hash_file, object_path,
+    ObjectMeta, ObjectStore, Oid, OidError, Overwrite, Quota, Sha256Writer, StoreError, hash_file,
+    object_path,
 };
 pub use webdav::{
     GetOutcome, Overwrite as WebdavOverwrite, RetryPolicy as WebdavRetryPolicy, WebdavBlobStore,

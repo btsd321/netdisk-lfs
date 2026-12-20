@@ -13,12 +13,13 @@ use axum::http::{HeaderMap, Method, Request, StatusCode};
 use http_body_util::BodyExt;
 use netdisk_lfs::{
     AccountsConfig, AppState, AuthConfig, BdpanConfig, CacheConfig, Config,
-    DEFAULT_CHUNK_SIZE_BYTES, FakeStore, ObjectStore, Oid, Role, RuntimeEnv, ServerConfig,
-    StorageBackend, StorageConfig, UserConfig, router,
+    DEFAULT_CHUNK_SIZE_BYTES, ObjectStore, Oid, Role, RuntimeEnv, ServerConfig, StorageBackend,
+    StorageConfig, UserConfig, router,
 };
 use serde_json::{Value, json};
 use tower::ServiceExt;
 
+use crate::common::fake::store::FakeStore;
 use crate::common::{basic_header, header_str, sha256_hex};
 
 const BATCH_PATH: &str = "/lfs/objects/batch";
